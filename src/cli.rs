@@ -100,41 +100,114 @@ fn resolve_shim_path() -> String {
     exe_name.to_owned()
 }
 
-/// Build a `jj` command honoring `JJ_WORKSPACE_ROOT` (exported by `jj -R <repo> bolt ...`, M9).
-fn jj_command() -> Command {
-    let mut cmd = Command::new("jj");
-    if let Some(ws) = env::var_os("JJ_WORKSPACE_ROOT")
-        && !ws.is_empty()
-    {
-        cmd.arg("-R").arg(ws);
-    }
-    cmd
+/// Configuration scope for `jj config` commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    User,
+    Repo,
 }
 
-fn jj_cmd(args: &[&str]) -> Result<String, String> {
-    let out = jj_command().args(args).output().map_err(|e| format!("failed to run jj: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("jj {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 output from jj".to_string())
-}
-
-/// Read the raw TOML value of `key` ONLY in the specified scope (`--user` or `--repo`),
-/// returning `None` if unset at that layer (never leaking inherited config into `--repo`).
-fn jj_config_get_in_scope(scope: &str, key: &str) -> Option<String> {
-    let out = jj_command().args(["config", "list", scope, key]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    for line in text.lines() {
-        if let Some((k, v)) = line.split_once('=')
-            && k.trim() == key
-        {
-            return Some(v.trim().to_owned());
+impl Scope {
+    fn as_flag(self) -> &'static str {
+        match self {
+            Scope::User => "--user",
+            Scope::Repo => "--repo",
         }
     }
-    None
+
+    fn label(self) -> &'static str {
+        match self {
+            Scope::User => "user",
+            Scope::Repo => "repo",
+        }
+    }
+}
+
+/// Thin wrapper around invoking `jj` with `JJ_WORKSPACE_ROOT` propagation.
+struct Jj;
+
+impl Jj {
+    /// Build a `jj` command honoring `JJ_WORKSPACE_ROOT` (exported by `jj -R <repo> bolt ...`, M9).
+    fn command() -> Command {
+        let mut cmd = Command::new("jj");
+        if let Some(ws) = env::var_os("JJ_WORKSPACE_ROOT")
+            && !ws.is_empty()
+        {
+            cmd.arg("-R").arg(ws);
+        }
+        cmd
+    }
+
+    fn run(args: &[&str]) -> Result<String, String> {
+        let out = Self::command().args(args).output().map_err(|e| format!("failed to run jj: {e}"))?;
+        if !out.status.success() {
+            return Err(format!("jj {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 output from jj".to_string())
+    }
+
+    /// Read the raw TOML value of `key` ONLY in `scope`, returning `None` if unset at that layer.
+    fn config_get(scope: Scope, key: &str) -> Option<String> {
+        let out = Self::command().args(["config", "list", scope.as_flag(), key]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=')
+                && k.trim() == key
+            {
+                return Some(v.trim().to_owned());
+            }
+        }
+        None
+    }
+
+    fn set_if_absent_managed(scope: Scope, key: &str, value: &str, sentinel: &str) -> Result<(), String> {
+        if Self::config_get(scope, key).is_none() {
+            Self::run(&["config", "set", scope.as_flag(), key, value])?;
+            let _ = Self::run(&["config", "set", scope.as_flag(), sentinel, "true"]);
+        }
+        Ok(())
+    }
+
+    fn unset_if_managed(scope: Scope, key: &str, sentinel: &str) {
+        if Self::config_get(scope, sentinel).is_some() {
+            let _ = Self::run(&["config", "unset", scope.as_flag(), key]);
+            let _ = Self::run(&["config", "unset", scope.as_flag(), sentinel]);
+        }
+    }
+
+    fn git_root() -> Result<PathBuf, String> {
+        let out = Self::command().args(["--ignore-working-copy", "git", "root"]).output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            if !s.is_empty() {
+                return Ok(PathBuf::from(s));
+            }
+        }
+        Err("not inside a Git-backed Jujutsu repository (`jj git root` failed)".into())
+    }
+
+    /// Resolve a `jj` revset (snapshotting the working copy so `@` reflects edits!)
+    /// or fall back to a raw Git revision/refname.
+    fn resolve_rev(rev: &str) -> Result<String, String> {
+        let out = Self::command().args(["log", "-r", rev, "--no-graph", "-T", "commit_id ++ \"\\n\""]).output();
+        if let Ok(o) = out
+            && o.status.success()
+        {
+            let lines: Vec<&str> = std::str::from_utf8(&o.stdout).unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if lines.len() == 1 && matches!(lines[0].len(), 40 | 64) {
+                return Ok(lines[0].to_owned());
+            }
+            if lines.len() > 1 {
+                return Err(format!("revset {rev:?} resolved to {} commits; specify a single commit", lines.len()));
+            }
+        }
+        Ok(rev.to_owned())
+    }
 }
 
 fn unquote_toml_string(raw: &str) -> String {
@@ -148,110 +221,81 @@ fn unquote_toml_string(raw: &str) -> String {
     }
 }
 
-fn find_jj_git_root() -> Result<PathBuf, String> {
-    let out = jj_command().args(["--ignore-working-copy", "git", "root"]).output();
-    if let Ok(o) = out
-        && o.status.success()
-    {
-        let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return Ok(PathBuf::from(s));
-        }
+fn set_optional_rev(slot: &mut Option<String>, arg: &str, usage: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(usage.to_owned());
     }
-    Err("not inside a Git-backed Jujutsu repository (`jj git root` failed)".into())
-}
-
-/// Resolve a `jj` revset (snapshotting the working copy so `@` reflects edits!)
-/// or fall back to a raw Git revision/refname.
-fn resolve_jj_rev(rev: &str) -> Result<String, String> {
-    let out = jj_command().args(["log", "-r", rev, "--no-graph", "-T", "commit_id ++ \"\\n\""]).output();
-    if let Ok(o) = out
-        && o.status.success()
-    {
-        let lines: Vec<&str> = std::str::from_utf8(&o.stdout).unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        if lines.len() == 1 && matches!(lines[0].len(), 40 | 64) {
-            return Ok(lines[0].to_owned());
-        }
-        if lines.len() > 1 {
-            return Err(format!("revset {rev:?} resolved to {} commits; specify a single commit", lines.len()));
-        }
-    }
-    Ok(rev.to_owned())
-}
-
-fn set_if_absent_managed(scope_flag: &str, key: &str, value: &str, sentinel: &str) -> Result<(), String> {
-    if jj_config_get_in_scope(scope_flag, key).is_none() {
-        jj_cmd(&["config", "set", scope_flag, key, value])?;
-        let _ = jj_cmd(&["config", "set", scope_flag, sentinel, "true"]);
-    }
+    *slot = Some(arg.to_owned());
     Ok(())
 }
 
-fn unset_if_managed(scope_flag: &str, key: &str, sentinel: &str) {
-    if jj_config_get_in_scope(scope_flag, sentinel).is_some() {
-        let _ = jj_cmd(&["config", "unset", scope_flag, key]);
-        let _ = jj_cmd(&["config", "unset", scope_flag, sentinel]);
+fn parse_optional_single_rev<'a>(args: &'a [String], usage: &str) -> Result<&'a str, String> {
+    if args.len() > 1 {
+        return Err(usage.to_owned());
     }
+    Ok(args.first().map(String::as_str).unwrap_or("@"))
 }
 
-fn parse_scope_and_preflight(args: &[String], allow_template: bool, cmd: &str, expected: &str) -> Result<(&'static str, bool), String> {
-    let mut scope_flag = "--user";
+fn parse_scope_and_preflight(args: &[String], allow_template: bool, cmd: &str, expected: &str) -> Result<(Scope, bool), String> {
+    let mut scope = Scope::User;
     let mut with_template = false;
     for a in args {
         match a.as_str() {
-            "--user" | "--global" => scope_flag = "--user",
-            "--repo" | "--local" => scope_flag = "--repo",
+            "--user" | "--global" => scope = Scope::User,
+            "--repo" | "--local" => scope = Scope::Repo,
             "--with-template" if allow_template => with_template = true,
             other => return Err(format!("unknown option for {cmd}: {other} (expected {expected})")),
         }
     }
-    let _ = jj_cmd(&["--version"])?;
+    let _ = Jj::run(&["--version"])?;
     // L3: `--repo` outside a repository must fail clearly instead of reporting success.
-    if scope_flag == "--repo" {
-        let _ = find_jj_git_root()?;
+    if scope == Scope::Repo {
+        let _ = Jj::git_root()?;
     }
-    Ok((scope_flag, with_template))
+    Ok((scope, with_template))
 }
 
 fn cmd_enable(args: &[String]) -> Result<i32, String> {
-    let (sf, with_template) = parse_scope_and_preflight(args, true, "enable", "--user, --repo, or --with-template")?;
+    let (scope, with_template) = parse_scope_and_preflight(args, true, "enable", "--user, --repo, or --with-template")?;
+    let sf = scope.as_flag();
     let shim = resolve_shim_path();
 
-    if let Some(prev_git) = jj_config_get_in_scope(sf, "git.executable-path") {
+    if let Some(prev_git) = Jj::config_get(scope, "git.executable-path") {
         let prev_unq = unquote_toml_string(&prev_git);
         if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") && !prev_unq.ends_with("jj-bolt-git.exe") {
-            let _ = jj_cmd(&["config", "set", sf, "jj-bolt.saved-git-path", &prev_unq]);
+            let _ = Jj::run(&["config", "set", sf, "jj-bolt.saved-git-path", &prev_unq]);
         }
     }
-    jj_cmd(&["config", "set", sf, "git.executable-path", &shim])?;
-    set_if_absent_managed(sf, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
+    Jj::run(&["config", "set", sf, "git.executable-path", &shim])?;
+    Jj::set_if_absent_managed(scope, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
 
     if with_template {
-        set_if_absent_managed(sf, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS, "jj-bolt.managed-badge-alias")?;
-        set_if_absent_managed(sf, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
+        Jj::set_if_absent_managed(scope, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS, "jj-bolt.managed-badge-alias")?;
+        Jj::set_if_absent_managed(scope, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
     }
 
     let tmpl_note = if with_template { ", bolt_badge template installed" } else { "" };
-    println!("Enabled jj-bolt ({} jj config: git.executable-path = {shim:?}{tmpl_note}; no Git 2.56 required).", sf.trim_start_matches('-'));
+    println!("Enabled jj-bolt ({} jj config: git.executable-path = {shim:?}{tmpl_note}; no Git 2.56 required).", scope.label());
     Ok(0)
 }
 
 fn cmd_disable(args: &[String]) -> Result<i32, String> {
-    let (sf, _) = parse_scope_and_preflight(args, false, "disable", "--user or --repo")?;
+    let (scope, _) = parse_scope_and_preflight(args, false, "disable", "--user or --repo")?;
+    let sf = scope.as_flag();
 
-    if let Some(saved_raw) = jj_config_get_in_scope(sf, "jj-bolt.saved-git-path") {
+    if let Some(saved_raw) = Jj::config_get(scope, "jj-bolt.saved-git-path") {
         let saved = unquote_toml_string(&saved_raw);
-        jj_cmd(&["config", "set", sf, "git.executable-path", &saved])?;
-        let _ = jj_cmd(&["config", "unset", sf, "jj-bolt.saved-git-path"]);
-    } else if jj_config_get_in_scope(sf, "git.executable-path").is_some() {
-        jj_cmd(&["config", "unset", sf, "git.executable-path"])?;
+        Jj::run(&["config", "set", sf, "git.executable-path", &saved])?;
+        let _ = Jj::run(&["config", "unset", sf, "jj-bolt.saved-git-path"]);
+    } else if Jj::config_get(scope, "git.executable-path").is_some() {
+        Jj::run(&["config", "unset", sf, "git.executable-path"])?;
     }
 
-    unset_if_managed(sf, "aliases.bolt", "jj-bolt.managed-alias");
-    unset_if_managed(sf, "templates.log", "jj-bolt.managed-log-template");
-    unset_if_managed(sf, "template-aliases.'bolt_badge(c)'", "jj-bolt.managed-badge-alias");
+    Jj::unset_if_managed(scope, "aliases.bolt", "jj-bolt.managed-alias");
+    Jj::unset_if_managed(scope, "templates.log", "jj-bolt.managed-log-template");
+    Jj::unset_if_managed(scope, "template-aliases.'bolt_badge(c)'", "jj-bolt.managed-badge-alias");
 
-    println!("Disabled jj-bolt ({} jj config cleaned).", sf.trim_start_matches('-'));
+    println!("Disabled jj-bolt ({} jj config cleaned).", scope.label());
     Ok(0)
 }
 
@@ -298,8 +342,8 @@ fn walk_verified_refs(
 
 fn load_verified_provenance(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
     let pin = extract_pin_from_jj_rev_arg(rev)?;
-    let resolved = resolve_jj_rev(rev)?;
-    let git_root = find_jj_git_root()?;
+    let resolved = Jj::resolve_rev(rev)?;
+    let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let p = verify_provenance(&mut repo, &resolved)?;
     if let Some(expected) = pin
@@ -314,8 +358,8 @@ fn load_verified_tree_provenance(rev: &str) -> Result<crate::boundaries::Verifie
     if extract_pin_from_jj_rev_arg(rev)?.is_some() {
         return load_verified_provenance(rev);
     }
-    let resolved = resolve_jj_rev(rev)?;
-    let git_root = find_jj_git_root()?;
+    let resolved = Jj::resolve_rev(rev)?;
+    let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     verify_tree_provenance(&mut repo, &resolved)
 }
@@ -324,7 +368,7 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
     if !args.is_empty() {
         return Err("usage: jj-bolt fsck".into());
     }
-    let git_root = find_jj_git_root()?;
+    let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let is_bare = repo.is_bare;
     let policy = load_missing_policy(&repo)?;
@@ -347,10 +391,7 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_id(args: &[String]) -> Result<i32, String> {
-    if args.len() > 1 {
-        return Err("usage: jj-bolt id [<rev>]".into());
-    }
-    let rev = args.first().map(String::as_str).unwrap_or("@");
+    let rev = parse_optional_single_rev(args, "usage: jj-bolt id [<rev>]")?;
     let p = load_verified_provenance(rev)?;
     println!("{}", to_hex(&p.commit_b3));
     Ok(0)
@@ -382,12 +423,7 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             }
             "--no-shallow" => no_shallow = true,
             other if other.starts_with('-') => return Err(format!("unknown option for check: {other}")),
-            other => {
-                if rev.is_some() {
-                    return Err("usage: jj-bolt check [<rev>] [--expect <64-hex>] [--no-shallow]".into());
-                }
-                rev = Some(other.to_owned());
-            }
+            other => set_optional_rev(&mut rev, other, "usage: jj-bolt check [<rev>] [--expect <64-hex>] [--no-shallow]")?,
         }
         i += 1;
     }
@@ -396,8 +432,8 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let pin_from_arg = extract_pin_from_jj_rev_arg(rev_s)?;
     let merged_expected =
         agree(pin_from_arg, expected, |a, b| format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b)))?;
-    let resolved = resolve_jj_rev(rev_s)?;
-    let git_root = find_jj_git_root()?;
+    let resolved = Jj::resolve_rev(rev_s)?;
+    let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let report = inspect_revision_oid(&mut repo, &resolved, merged_expected.as_ref(), no_shallow, false)?;
     if let Some(msg) = report.status.failure_message() {
@@ -421,12 +457,12 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
         }
         i += 1;
     }
-    let git_root = find_jj_git_root()?;
+    let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let ctx = ContextKeys::new();
 
     let tmpl = r#"commit_id ++ "\t" ++ change_id.short(8) ++ "\t" ++ bookmarks ++ "\t" ++ description.first_line() ++ "\n""#;
-    let out = jj_cmd(&["log", "-r", &revset, "--no-graph", "-T", tmpl])?;
+    let out = Jj::run(&["log", "-r", &revset, "--no-graph", "-T", tmpl])?;
 
     let mut session = VerifySession::new(true);
     let mut had_tamper = false;
@@ -471,7 +507,7 @@ fn cmd_coverage(args: &[String]) -> Result<i32, String> {
             other => return Err(format!("unknown option for coverage: {other}")),
         }
     }
-    let git_root = find_jj_git_root()?;
+    let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let policy = load_missing_policy(&repo)?;
     let mut carrying = 0usize;
@@ -501,14 +537,23 @@ fn cmd_coverage(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_policy(args: &[String]) -> Result<i32, String> {
-    let mut global = false;
-    let mut local = false;
+    let mut scope: Option<Scope> = None;
     let mut missing: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
-            "--global" | "--user" => global = true,
-            "--local" | "--repo" => local = true,
+            "--global" | "--user" => {
+                if scope == Some(Scope::Repo) {
+                    return Err("cannot pass both --global and --local".into());
+                }
+                scope = Some(Scope::User);
+            }
+            "--local" | "--repo" => {
+                if scope == Some(Scope::User) {
+                    return Err("cannot pass both --global and --local".into());
+                }
+                scope = Some(Scope::Repo);
+            }
             "--missing" => {
                 i += 1;
                 let v = args.get(i).ok_or("--missing requires ignore|warn|error")?;
@@ -518,15 +563,13 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
         }
         i += 1;
     }
-    if global && local {
-        return Err("cannot pass both --global and --local".into());
-    }
+    let scope = scope.unwrap_or(Scope::Repo);
     let pol = missing.ok_or("usage: jj-bolt policy --missing ignore|warn|error [--local | --global]")?;
     let parsed_pol = MissingPolicy::parse(&pol)?;
-    if global {
+    if scope == Scope::User {
         set_missing_policy(true, parsed_pol.as_str())?;
     } else {
-        let git_root = find_jj_git_root()?;
+        let git_root = Jj::git_root()?;
         let real_git = crate::shim::resolve_real_git()?;
         let out = Command::new(&real_git)
             .arg("--git-dir")
@@ -538,7 +581,7 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
             return Err(format!("git config failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
     }
-    println!("Set bolt.missing = {pol} ({}).", if global { "global" } else { "repo" });
+    println!("Set bolt.missing = {pol} ({}).", if scope == Scope::User { "global" } else { "repo" });
     Ok(0)
 }
 
@@ -553,12 +596,7 @@ fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
         match a.as_str() {
             "--upsert" => upsert = true,
             other if other.starts_with('-') => return Err(format!("unknown option for forge-comment: {other}")),
-            other => {
-                if rev.is_some() {
-                    return Err("usage: jj-bolt forge-comment [<rev>] [--upsert]".into());
-                }
-                rev = Some(other.to_owned());
-            }
+            other => set_optional_rev(&mut rev, other, "usage: jj-bolt forge-comment [<rev>] [--upsert]")?,
         }
     }
     let prov = load_verified_provenance(rev.as_deref().unwrap_or("@"))?;
@@ -592,11 +630,8 @@ fn cmd_verify_boundary(
             }
             other if other.starts_with('-') => return Err(format!("unknown option for {cmd_name}: {other}")),
             other => {
-                if rev.is_some() {
-                    let text_hint = if allow_text_flag { " [--text <md>]" } else { "" };
-                    return Err(format!("usage: jj-bolt {cmd_name} [<rev>] [--tree-only]{text_hint}"));
-                }
-                rev = Some(other.to_owned());
+                let text_hint = if allow_text_flag { " [--text <md>]" } else { "" };
+                set_optional_rev(&mut rev, other, &format!("usage: jj-bolt {cmd_name} [<rev>] [--tree-only]{text_hint}"))?;
             }
         }
         i += 1;
@@ -628,10 +663,8 @@ fn cmd_verify_forge_comment(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_patch_headers(args: &[String]) -> Result<i32, String> {
-    if args.len() > 1 {
-        return Err("usage: jj-bolt patch-headers [<rev>]".into());
-    }
-    let prov = load_verified_provenance(args.first().map(String::as_str).unwrap_or("@"))?;
+    let rev = parse_optional_single_rev(args, "usage: jj-bolt patch-headers [<rev>]")?;
+    let prov = load_verified_provenance(rev)?;
     print!("{}", format_patch_headers(&prov));
     Ok(0)
 }
@@ -660,12 +693,7 @@ fn cmd_release_meta(args: &[String]) -> Result<i32, String> {
                 fmt = args.get(i).ok_or("--format requires all|oci|intoto|cargo|pyproject|json")?.clone();
             }
             other if other.starts_with('-') => return Err(format!("unknown option for release-meta: {other}")),
-            other => {
-                if rev.is_some() {
-                    return Err("usage: jj-bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]".into());
-                }
-                rev = Some(other.to_owned());
-            }
+            other => set_optional_rev(&mut rev, other, "usage: jj-bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]")?,
         }
         i += 1;
     }

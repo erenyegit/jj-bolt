@@ -13,8 +13,7 @@ fn main() -> ExitCode {
         }
     }
     match jj_bolt::cli::run_cli(&args) {
-        Ok(0) => ExitCode::SUCCESS,
-        Ok(c) => ExitCode::from(u8::try_from(c).unwrap_or(1)),
+        Ok(c) => jj_bolt::exit_code_from_i32(c),
         Err(msg) => {
             eprintln!("jj-bolt: error: {msg}");
             ExitCode::from(1)

@@ -24,3 +24,10 @@ pub mod state;
 
 /// Current experimental pre-1.0 version string.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Convert a signed process exit status into an `ExitCode`, mapping `0` to
+/// `ExitCode::SUCCESS` and clamping any non-zero status to `1..=255` so an
+/// out-of-range failure code can never silently truncate to success.
+pub fn exit_code_from_i32(code: i32) -> std::process::ExitCode {
+    if code == 0 { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::from(u8::try_from(code.clamp(1, 255)).unwrap_or(1)) }
+}
