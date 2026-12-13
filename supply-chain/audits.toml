@@ -28,6 +28,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7 (commit 820e7fddc709; byte-reproducible .crate SHA-256 0504c8f18e7c9afe86c77986087e3c953fdfc3a5aee76abd0208edf6ab3f863b, BLAKE3 a0eaa46ddc774db31cc81c6c1ffc8541bfee01d5444b753bc126733ab8dfbd21): two-family cumulative RC delta audited (gpt-6.2-astra + claude-opus-5.5), Z3-proved assembly kernels, 0 undocumented unsafe, 8/8 landing gates green."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory release v0.20.0+blake3-fe0acd928abee9e8997d74321e5a7ed944fb6a87e2ded43b677803d089d38ac1 (commit b11ce5e5f980; byte-reproducible .crate SHA-256 7c228752fe5d5886ec5c7ac3b915c969931eb6e5cb340631e3348f8f281726dc, BLAKE3 ccbc34176ddc8bfd5f5c85e650fdfc710618525db65cc99431077bb3c3391109): Tier 1 Windows x86-64, 20/20 long-proofs, 13/13 release-check, two-family cumulative high-reasoning audits (Gemini 3.1 Pro + GPT-5.4)."
+
 [[audits.blake3-servil-version]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
@@ -39,6 +45,12 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.14.0 (byte-reproducible .crate SHA-256 72286b40038707c0d3440858172171bfca38efc9b2432d10fa40133f2174774d, BLAKE3 df6daea2facb69b2a3cdace0b0b926b594acf302d8b024b05e22daf9a97b3bcb)."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.20.0 (byte-reproducible .crate SHA-256 925ffc479a6f7190cda725b45a2794895a695a5486fc216d61e6c6e897cbae16, BLAKE3 ac40d1b0ff464930e94830dcc6bd088a578c197e9630e783d58fb534cc7e6228)."
 
 [[audits.git-bolt]]
 who = "John Servil <johnservil@users.noreply.github.com>"
@@ -57,6 +69,12 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "1.2.1+dev@git:c40379fa796334510aa040ccb5d58414e61a75a8"
 notes = "First-party Servil Software Factory commit c40379fa (git-bolt#86, main): additive 1.x seams for jj-bolt deduplication (MissingPolicy, verify_single_ref, scrubbed_git_cmd, resolve_real_git_with, read_bounded_stdin, add_blake3_headers_to_commit_oid_typed), 0 unsafe, 70/70 tests, 11/11 smoke, 16/16 controls, 10/10 Lean proofs, cargo-causal PASS."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "1.3.0"
+notes = "First-party Servil Software Factory release v1.3.0+blake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd (commit 30c1a8c1; 3-builder reproducible .crate SHA-256 3231155e7ad12cc873b4b7cf6ba34036bae97a960972a07270d6eca11f76bce7, BLAKE3 41a11f914b0e550963bcc508f90a13ce1c82672c7eb37f16f5646d5198de7f65): Tier 1 Windows, blake3-servil-core 0.20.0, 0 third-party deps, 0 cargo-vet exemptions, #![forbid(unsafe_code)], two-family cumulative high-reasoning audits (Gemini 3.1 Pro + GPT-5.4)."
 
 [[audits.git-bolt]]
 who = "John Servil <johnserviltech@proton.me>"
