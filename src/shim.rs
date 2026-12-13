@@ -31,9 +31,35 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+fn strip_os_prefix(s: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let rest = s.as_bytes().strip_prefix(prefix.as_bytes())?;
+    Some(OsString::from_vec(rest.to_vec()))
+}
+
+#[cfg(windows)]
+fn strip_os_prefix(s: &OsStr, prefix: &str) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let wide: Vec<u16> = s.encode_wide().collect();
+    let pwide: Vec<u16> = prefix.encode_utf16().collect();
+    let rest = wide.strip_prefix(pwide.as_slice())?;
+    Some(OsString::from_wide(rest))
+}
+
+#[cfg(unix)]
+fn bytes_to_os_string(bytes: &[u8]) -> Result<OsString, String> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes.to_vec()))
+}
+
+#[cfg(windows)]
+fn bytes_to_os_string(bytes: &[u8]) -> Result<OsString, String> {
+    std::str::from_utf8(bytes).map(OsString::from).map_err(|_| "non-UTF-8 Git path or refname is not supported on Windows".to_string())
+}
 
 /// Resolve the underlying real `git` executable without recursing into `jj-bolt-git`.
 pub fn resolve_real_git() -> Result<PathBuf, String> {
@@ -59,7 +85,7 @@ pub(crate) fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
         if s == OsStr::new("--") {
             return GitInvocation { git_dir, chdir, subcmd: None };
         }
-        if !s.as_bytes().starts_with(b"-") {
+        if !s.as_encoded_bytes().starts_with(b"-") {
             return GitInvocation { git_dir, chdir, subcmd: Some((i, s.to_os_string())) };
         }
         if s == OsStr::new("--git-dir") {
@@ -81,8 +107,8 @@ pub(crate) fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
         } else if matches!(s.to_str(), Some("-c" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env" | "--attr-source")) {
             i += 2;
             continue;
-        } else if let Some(v) = s.as_bytes().strip_prefix(b"--git-dir=") {
-            git_dir = Some(PathBuf::from(OsString::from_vec(v.to_vec())));
+        } else if let Some(v) = strip_os_prefix(s, "--git-dir=") {
+            git_dir = Some(PathBuf::from(v));
         }
         i += 1;
     }
@@ -306,7 +332,7 @@ fn resolve_git_dir_abs(real_git: &Path, inv: &GitInvocation) -> Option<PathBuf> 
             while matches!(s.last(), Some(b'\n' | b'\r')) {
                 s = &s[..s.len() - 1];
             }
-            if s.is_empty() { target_dir } else { Some(PathBuf::from(OsStr::from_bytes(s))) }
+            if s.is_empty() { target_dir } else { bytes_to_os_string(s).ok().map(PathBuf::from).or(target_dir) }
         }
         _ => target_dir,
     }
@@ -318,8 +344,12 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
     let has_porcelain = args.iter().any(|a| a == "--porcelain");
     // NOTE (L2): on `git fetch`, `-n` means `--no-tags`, NOT `--dry-run`!
     let has_dry_run = args.iter().any(|a| a == "--dry-run");
-    if !has_porcelain || has_dry_run {
+    let has_help = args.iter().any(|a| a == "--help" || a == "-h");
+    if has_dry_run || has_help {
         return Ok(targeted_passthrough(real_git, inv, args));
+    }
+    if !has_porcelain {
+        return Err("refusing unverified `git fetch` without `--porcelain` (set JJ_BOLT_SKIP_HOOK=1 to bypass)".into());
     }
 
     let git_dir_abs = resolve_git_dir_abs(real_git, inv).ok_or_else(|| "could not resolve target Git directory for fetch rollback".to_string())?;
@@ -417,17 +447,23 @@ fn verify_fetched_ref(
 /// diagnostic on stderr if any rollback fails.
 fn rollback_fetched_refs(real_git: &Path, git_dir: &Path, mutated: &[&FetchPorcelainUpdate]) {
     for u in mutated {
-        let dst_os = OsStr::from_bytes(&u.dst_ref);
+        let dst_os = match bytes_to_os_string(&u.dst_ref) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("jj-bolt: warning: cannot roll back ref {}: {e}", u.dst_ref_lossy_sanitized());
+                continue;
+            }
+        };
         let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
         if u.old_oid.is_zero() {
             // Newly created ref: delete it if still pointing at `new_oid`.
-            cmd.arg("update-ref").arg("-d").arg(dst_os).arg(u.new_oid.to_hex());
+            cmd.arg("update-ref").arg("-d").arg(&dst_os).arg(u.new_oid.to_hex());
         } else if u.new_oid.is_zero() {
             // Pruned ref (`flag == b'-'`): restore it to `old_oid`.
-            cmd.arg("update-ref").arg(dst_os).arg(u.old_oid.to_hex());
+            cmd.arg("update-ref").arg(&dst_os).arg(u.old_oid.to_hex());
         } else {
             // Updated ref: restore from `new_oid` back to `old_oid`.
-            cmd.arg("update-ref").arg(dst_os).arg(u.old_oid.to_hex()).arg(u.new_oid.to_hex());
+            cmd.arg("update-ref").arg(&dst_os).arg(u.old_oid.to_hex()).arg(u.new_oid.to_hex());
         }
         match cmd.output() {
             Ok(o) if o.status.success() => {}
@@ -610,7 +646,7 @@ struct PushRefspec {
 /// (including deletions).
 fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation, sub_idx: usize) -> Result<i32, String> {
     let push_args = &args[sub_idx + 1..];
-    if push_args.iter().any(|a| a == "--dry-run" || a == "-n") {
+    if push_args.iter().any(|a| a == "--dry-run" || a == "-n" || a == "--help" || a == "-h") {
         return Ok(targeted_passthrough(real_git, inv, args));
     }
     if push_args.iter().any(|a| a.to_str().is_none()) {
@@ -637,7 +673,7 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation, sub_idx:
         }
     }
     if refspecs.is_empty() && leases_by_ref.is_empty() {
-        return Ok(targeted_passthrough(real_git, inv, args));
+        return Err("refusing unstamped `git push` without explicit OID refspec or `--force-with-lease` (set JJ_BOLT_SKIP_HOOK=1 to bypass)".into());
     }
 
     // L4: Serialize load -> stamp -> push -> save across concurrent pushes.
@@ -860,11 +896,27 @@ mod tests {
         assert_eq!(inv.subcmd, Some((4, OsString::from("fetch"))));
 
         // Non-UTF-8 Unix paths before the subcommand must not disable fetch/push interception.
-        let non_utf8 = OsString::from_vec(b"/tmp/repo-\xff/.git".to_vec());
-        let args2 = vec![OsString::from("--git-dir"), non_utf8.clone(), OsString::from("push"), OsString::from("origin")];
-        let inv2 = parse_git_invocation(&args2);
-        assert_eq!(inv2.git_dir, Some(PathBuf::from(&non_utf8)));
-        assert_eq!(inv2.subcmd, Some((2, OsString::from("push"))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = OsString::from_vec(b"/tmp/repo-\xff/.git".to_vec());
+            let args2 = vec![OsString::from("--git-dir"), non_utf8.clone(), OsString::from("push"), OsString::from("origin")];
+            let inv2 = parse_git_invocation(&args2);
+            assert_eq!(inv2.git_dir, Some(PathBuf::from(&non_utf8)));
+            assert_eq!(inv2.subcmd, Some((2, OsString::from("push"))));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = "--git-dir=C:\\tmp\\repo-".encode_utf16().collect();
+            wide.push(0xD800); // unpaired surrogate valid in NTFS
+            wide.extend("\\.git".encode_utf16());
+            let eq_arg = OsString::from_wide(&wide);
+            let args2 = vec![eq_arg, OsString::from("fetch"), OsString::from("--porcelain")];
+            let inv2 = parse_git_invocation(&args2);
+            assert!(inv2.git_dir.is_some());
+            assert_eq!(inv2.subcmd, Some((1, OsString::from("fetch"))));
+        }
     }
 
     #[test]

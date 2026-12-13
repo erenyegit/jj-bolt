@@ -76,22 +76,28 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
 }
 
 fn resolve_shim_path() -> String {
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            if dir.join("jj-bolt-git").is_file() {
-                return "jj-bolt-git".to_owned();
-            }
-        }
-    }
+    let exe_name = if cfg!(windows) { "jj-bolt-git.exe" } else { "jj-bolt-git" };
+    // Prefer the sibling binary next to `jj-bolt` itself, resolved to an absolute path,
+    // so neither Windows CWD-first `CreateProcess` search nor PATH hijacking can divert it.
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("jj-bolt-git");
+        let sibling = dir.join(exe_name);
         if sibling.is_file() {
-            return sibling.to_string_lossy().into_owned();
+            let abs = std::fs::canonicalize(&sibling).unwrap_or(sibling);
+            return abs.to_string_lossy().into_owned();
         }
     }
-    "jj-bolt-git".to_owned()
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let candidate = dir.join(exe_name);
+            if candidate.is_file() {
+                let abs = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                return abs.to_string_lossy().into_owned();
+            }
+        }
+    }
+    exe_name.to_owned()
 }
 
 /// Build a `jj` command honoring `JJ_WORKSPACE_ROOT` (exported by `jj -R <repo> bolt ...`, M9).
@@ -213,7 +219,7 @@ fn cmd_enable(args: &[String]) -> Result<i32, String> {
 
     if let Some(prev_git) = jj_config_get_in_scope(sf, "git.executable-path") {
         let prev_unq = unquote_toml_string(&prev_git);
-        if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") {
+        if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") && !prev_unq.ends_with("jj-bolt-git.exe") {
             let _ = jj_cmd(&["config", "set", sf, "jj-bolt.saved-git-path", &prev_unq]);
         }
     }
@@ -353,7 +359,12 @@ fn cmd_id(args: &[String]) -> Result<i32, String> {
 /// Extract an optional `+blake3-<64-hex>` pin from a `jj` bookmark/tag name
 /// (stripping trailing `@<remote>` if present, M7).
 fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<[u8; 32]>, String> {
-    let candidate = rev.split_once('@').map(|(lhs, _)| lhs).unwrap_or(rev);
+    // Strip a trailing JJ `@remote` suffix (e.g., `main+blake3-<64-hex>@origin`),
+    // without truncating names that contain `@` before `+blake3-` (e.g., `topic@x+blake3-<64-hex>`).
+    let candidate = match rev.rsplit_once('@') {
+        Some((lhs, rhs)) if !rhs.is_empty() && !rhs.contains("+blake3-") => lhs,
+        _ => rev,
+    };
     extract_blake3_pin_from_refname(candidate)
 }
 
@@ -661,4 +672,19 @@ fn cmd_release_meta(args: &[String]) -> Result<i32, String> {
     let prov = load_verified_provenance(rev.as_deref().unwrap_or("@"))?;
     print!("{}", format_release_meta(&prov, &fmt)?);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_pin_handles_remote_suffix_and_at_in_bookmark_name() {
+        let hex = "ab".repeat(32);
+        let expected = [0xabu8; 32];
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("main+blake3-{hex}@origin")).unwrap(), Some(expected));
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}")).unwrap(), Some(expected));
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}@origin")).unwrap(), Some(expected));
+        assert_eq!(extract_pin_from_jj_rev_arg("main@origin").unwrap(), None);
+    }
 }

@@ -26,14 +26,25 @@ static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
 /// Exclusive advisory file lock over `<git-dir>/jj-bolt-state.lock` held for
 /// the duration of a load → stamp → push → save cycle so concurrent pushes
 /// never lose each other's lease records (L4). Released automatically on drop.
+#[derive(Debug)]
 pub struct BoltStateLock {
     _file: File,
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!("refusing to follow symlink {}", path.display())),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
 }
 
 impl BoltStateLock {
     /// Acquire an exclusive advisory lock on `<git_dir>/jj-bolt-state.lock`.
     pub fn acquire(git_dir: &Path) -> Result<Self, String> {
         let path = git_dir.join(LOCK_FILE);
+        reject_symlink(&path)?;
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
         file.lock().map_err(|e| format!("lock {}: {e}", path.display()))?;
         Ok(Self { _file: file })
@@ -53,6 +64,7 @@ impl BoltState {
     /// Load state from `<git_dir>/jj-bolt-state`, returning empty state if absent.
     pub fn load(git_dir: &Path) -> Result<Self, String> {
         let path = git_dir.join(STATE_FILE);
+        reject_symlink(&path)?;
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -302,6 +314,40 @@ mod tests {
 
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched", "save must never follow pre-planted symlinks");
         assert_eq!(BoltState::load(&dir).unwrap(), st);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_and_lock_refuse_preplanted_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("jj-bolt-symlink-read-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("outside.txt");
+        fs::write(&target, "# fake state\n").unwrap();
+        symlink(&target, dir.join(STATE_FILE)).unwrap();
+        symlink(&target, dir.join(LOCK_FILE)).unwrap();
+        assert!(BoltState::load(&dir).unwrap_err().contains("symlink"));
+        match BoltStateLock::acquire(&dir) {
+            Err(e) => assert!(e.contains("symlink"), "unexpected lock error: {e}"),
+            Ok(_) => panic!("BoltStateLock::acquire must refuse pre-planted symlink"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consecutive_saves_overwrite_existing_state_cleanly() {
+        let dir = std::env::temp_dir().join(format!("jj-bolt-overwrite-save-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut st1 = BoltState::default();
+        st1.leases.insert(("origin".to_owned(), "refs/heads/main".to_owned()), (oid(0x11), oid(0x22)));
+        st1.save(&dir).unwrap();
+        let mut st2 = BoltState::default();
+        st2.leases.insert(("origin".to_owned(), "refs/heads/main".to_owned()), (oid(0x33), oid(0x44)));
+        st2.save(&dir).unwrap();
+        assert_eq!(BoltState::load(&dir).unwrap(), st2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

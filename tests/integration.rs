@@ -31,14 +31,18 @@ fn jj_bolt_git_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_jj-bolt-git"))
 }
 
-fn path_with_bins() -> String {
+fn path_with_bins() -> std::ffi::OsString {
     let bin_dir = jj_bolt_bin().parent().unwrap().to_path_buf();
-    let cur = std::env::var("PATH").unwrap_or_default();
-    format!("{}:{cur}", bin_dir.display())
+    let mut paths = vec![bin_dir];
+    if let Some(cur) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&cur));
+    }
+    std::env::join_paths(paths).expect("join PATH")
 }
 
 fn run_git(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    let out = Command::new("git").args(args).current_dir(dir).env("HOME", home).env("GIT_CONFIG_NOSYSTEM", "1").output().expect("spawn git");
+    let out =
+        Command::new("git").args(args).current_dir(dir).env("HOME", home).env("USERPROFILE", home).env("GIT_CONFIG_NOSYSTEM", "1").output().expect("spawn git");
     assert!(
         out.status.success(),
         "git {:?} failed in {}:\nstdout: {}\nstderr: {}",
@@ -55,7 +59,10 @@ fn run_jj_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", home.join(".config"))
+        .env("JJ_CONFIG", home.join(".config/jj/config.toml"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("PATH", path_with_bins())
         .output()
@@ -80,7 +87,10 @@ fn run_jj_bolt_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", home.join(".config"))
+        .env("JJ_CONFIG", home.join(".config/jj/config.toml"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("PATH", path_with_bins())
         .output()
@@ -89,7 +99,8 @@ fn run_jj_bolt_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
 
 fn setup_jj_user(home: &Path) {
     fs::create_dir_all(home.join(".config/jj")).unwrap();
-    let cfg = format!("[user]\nname = \"Bob\"\nemail = \"bob@example.com\"\n[git]\nexecutable-path = \"{}\"\n", jj_bolt_git_bin().display());
+    let shim_escaped = jj_bolt_git_bin().display().to_string().replace('\\', "\\\\");
+    let cfg = format!("[user]\nname = \"Bob\"\nemail = \"bob@example.com\"\n[git]\nexecutable-path = \"{shim_escaped}\"\n");
     fs::write(home.join(".config/jj/config.toml"), cfg).unwrap();
 }
 

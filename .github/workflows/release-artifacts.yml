@@ -1,0 +1,126 @@
+name: release artifacts
+
+# Builds reproducible jj-bolt + jj-bolt-git release artifacts on independent
+# Linux builders (ubuntu-24.04 x86-64 x2 and ubuntu-24.04-arm AArch64) inside
+# the hash-pinned Ubuntu 26.04 container, plus macOS Arm64, and verifies
+# byte-for-byte parity across independent builders for:
+#   - jj-bolt-*.crate (3 builders)
+#   - jj-bolt-x86_64-unknown-linux-gnu & jj-bolt-git-x86_64-unknown-linux-gnu (2 builders)
+#   - jj-bolt-x86_64-pc-windows-gnu.exe & jj-bolt-git-x86_64-pc-windows-gnu.exe (2 builders)
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit to build reproducible release artifacts for"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-and-windows:
+    name: reproducible crate, Linux static, and Windows x86-64 (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ubuntu-24.04-a
+            os: ubuntu-24.04
+          - label: ubuntu-24.04-b
+            os: ubuntu-24.04
+          - label: ubuntu-24.04-arm
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
+          fetch-depth: 2
+      - name: Install pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/jj-bolt-release.toolchain)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+      - name: Package reproducible .crate archive
+        run: sh tools/crates-release.sh --no-verify
+      - name: Build static Linux binaries and reproducible Windows x86-64 .exe in pinned container
+        run: |
+          IMAGE=$(sed -n 's/^image //p' tools/jj-bolt-release.toolchain)
+          docker run --rm -v "$PWD":/src -w /src "$IMAGE" sh tools/jj-bolt-release-container.sh
+      - name: Upload artifacts (${{ matrix.label }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist-${{ matrix.label }}
+          path: dist/
+          retention-days: 14
+
+  build-macos:
+    name: macOS Arm64 release binaries (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
+          fetch-depth: 2
+      - name: Install pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/jj-bolt-release.toolchain)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+      - name: Build macOS Arm64 binaries
+        run: sh tools/jj-bolt-release.sh
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist-macos-15
+          path: dist/
+          retention-days: 14
+
+  verify-reproducibility:
+    name: verify byte-for-byte parity across independent builders
+    needs: build-linux-and-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-a
+          path: dist-x86-a
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-b
+          path: dist-x86-b
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-arm
+          path: dist-arm
+      - name: Compare .crate, Linux x86-64, and Windows x86-64 .exe byte-for-byte
+        run: |
+          set -eu
+          for f in dist-x86-a/*.crate; do
+            base=$(basename "$f")
+            echo "=== Comparing $base across ubuntu-24.04-a, ubuntu-24.04-b, ubuntu-24.04-arm ==="
+            sha256sum "dist-x86-a/$base" "dist-x86-b/$base" "dist-arm/$base"
+            cmp "dist-x86-a/$base" "dist-x86-b/$base"
+            cmp "dist-x86-a/$base" "dist-arm/$base"
+            cmp "dist-x86-a/$base.sha256" "dist-arm/$base.sha256"
+            cmp "dist-x86-a/$base.b3" "dist-arm/$base.b3"
+            echo "MATCH: $base byte-for-byte identical across all 3 independent builders"
+          done
+          for base in \
+            jj-bolt-x86_64-unknown-linux-gnu \
+            jj-bolt-git-x86_64-unknown-linux-gnu \
+            jj-bolt-x86_64-pc-windows-gnu.exe \
+            jj-bolt-git-x86_64-pc-windows-gnu.exe; do
+            echo "=== Comparing $base across ubuntu-24.04-a vs ubuntu-24.04-b ==="
+            sha256sum "dist-x86-a/$base" "dist-x86-b/$base"
+            cmp "dist-x86-a/$base" "dist-x86-b/$base"
+            cmp "dist-x86-a/$base.sha256" "dist-x86-b/$base.sha256"
+            cmp "dist-x86-a/$base.b3" "dist-x86-b/$base.b3"
+            echo "MATCH: $base byte-for-byte identical across independent ubuntu-24.04 builders"
+          done
