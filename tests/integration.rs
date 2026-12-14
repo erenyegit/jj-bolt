@@ -1180,3 +1180,12 @@ fn enable_print_and_config_dropin_work_without_mutating_user_config() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn counts_ratchet_is_retired_in_favor_of_forbid_lints() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    assert!(!root.join("tools/counts.py").exists(), "Goodhart-prone tools/counts.py must stay retired");
+    let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    assert!(manifest.contains("unsafe_code = \"forbid\""));
+    assert!(manifest.contains("cast_possible_truncation = \"forbid\""));
+}

@@ -57,11 +57,10 @@ jobs:
           jj --version
           cargo nextest --version
 
-      - name: Format, counts, clippy, rustdoc, nextest, and clean-$HOME smoke test
+      - name: Format, clippy, rustdoc, nextest, and clean-$HOME smoke test
         run: |
           cargo fetch --locked
           cargo fmt -- --check
-          python3 tools/counts.py
           cargo clippy --all-targets --locked -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
           cargo nextest run --locked
