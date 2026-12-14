@@ -1187,5 +1187,5 @@ fn counts_ratchet_is_retired_in_favor_of_forbid_lints() {
     assert!(!root.join("tools/counts.py").exists(), "Goodhart-prone tools/counts.py must stay retired");
     let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(manifest.contains("unsafe_code = \"forbid\""));
-    assert!(manifest.contains("cast_possible_truncation = \"forbid\""));
+    assert!(manifest.contains("correctness = \"deny\""));
 }

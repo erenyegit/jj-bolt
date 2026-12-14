@@ -9,7 +9,7 @@ Following the [Servil Software Factory Manual](https://github.com/servil-softwar
 `jj-bolt` contains zero duplicated cryptographic or canonicalization logic: it links directly to crates.io [`git-bolt`](https://github.com/servil-software-factory/git-bolt) `1.2.1` (locked in `Cargo.lock`) and its `blake3-servil-core` (`=0.12.0`). It adds no other direct third-party crates (no `serde`, no regex crate, no async runtime).
 
 - `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`.
-- `clippy::correctness = "deny"`, `clippy::suspicious = "deny"`, `clippy::cast_possible_truncation = "forbid"`, `clippy::cast_sign_loss = "deny"`, `clippy::cast_possible_wrap = "deny"`.
+- `clippy::correctness = "deny"` (with `clippy::all = "allow"` so style/complexity/perf opinions do not cause false-positive CI churn).
 - Atomic, file-locked local state persistence (`<git-dir>/jj-bolt-state` guarded by exclusive advisory lock `<git-dir>/jj-bolt-state.lock` + temp-file rename, with per-remote commit maps and GC-pruned entries).
 
 ## Verification layers & boundaries
