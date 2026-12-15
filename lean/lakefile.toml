@@ -1,0 +1,6 @@
+name = "jjbolt-lean"
+version = "0.1.0"
+defaultTargets = ["JjBolt"]
+
+[[lean_lib]]
+name = "JjBolt"

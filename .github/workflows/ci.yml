@@ -71,6 +71,16 @@ jobs:
         if: matrix.target.os == 'ubuntu-24.04'
         run: python3 tools/controls.py
 
+      - name: Build Lean 4 proofs and verify L3 conformance vectors (Linux)
+        if: matrix.target.os == 'ubuntu-24.04'
+        run: |
+          sh tools/ci-tools.sh elan
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.elan/bin:$PATH"
+          elan-init -y --default-toolchain "$(cat lean/lean-toolchain)"
+          cd lean && lake build
+          lake env lean --run TestVectors.lean > /tmp/test-vectors-regen.txt
+          diff -u test-vectors.txt /tmp/test-vectors-regen.txt
+
       - name: Run causal RED->GREEN check on pull requests (cargo-causal)
         if: github.event_name == 'pull_request' && matrix.target.os == 'ubuntu-24.04'
         env:
