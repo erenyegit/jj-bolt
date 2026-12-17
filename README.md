@@ -19,32 +19,13 @@ Git-backed `jj` repositories use Git's SHA-1 (SHA1DC) or SHA-256 object IDs on d
 
 ## Install & Quickstart
 
-No Rust toolchain is required — prebuilt, byte-reproducible standalone binaries (`jj-bolt` and `jj-bolt-git`) are published for Linux, macOS, and Windows on [GitHub Releases](https://github.com/servil-software-factory/jj-bolt/releases/tag/v0.1.0%2Bblake3-fd80a65fa2671f835e27166fffa66f9b0f54319e34937f1156b0adbda5ac25f6).
+No Rust toolchain is required — prebuilt, byte-reproducible standalone binaries (`jj-bolt` and `jj-bolt-git`) are published for Linux (`x86_64` and `aarch64`), macOS (`aarch64`), and Windows (`x86_64`) on [GitHub Releases](https://github.com/servil-software-factory/jj-bolt/releases/latest), each accompanied by `.sha256` and `.b3` digest sidecars.
 
 ### Option A: Prebuilt standalone binaries (no Rust required)
 
-Linux (`x86_64`):
+Download the `jj-bolt-*` and `jj-bolt-git-*` binaries for your platform along with their `.sha256` or `.b3` digest files from the [latest release](https://github.com/servil-software-factory/jj-bolt/releases/latest), verify the digests (`sha256sum -c` or `b3sum -c`), mark them executable (`chmod +x`), and place both `jj-bolt` and `jj-bolt-git` on your `PATH`.
 
-```sh
-mkdir -p ~/.local/bin
-BASE="https://github.com/servil-software-factory/jj-bolt/releases/download/v0.1.0%2Bblake3-fd80a65fa2671f835e27166fffa66f9b0f54319e34937f1156b0adbda5ac25f6"
-curl -fL "$BASE/jj-bolt-x86_64-unknown-linux-gnu" -o ~/.local/bin/jj-bolt
-curl -fL "$BASE/jj-bolt-git-x86_64-unknown-linux-gnu" -o ~/.local/bin/jj-bolt-git
-printf '%s\n' \
-  "8403a626ffb38c69d554bd4b0896cbe96147c82a14c8b99e5d5d89c17b191af6  $HOME/.local/bin/jj-bolt" \
-  "ec64ac3d34d2b788ce0e5bb46caf26f99f4bce8aa9d87f3fd142ba05b7f0fde2  $HOME/.local/bin/jj-bolt-git" \
-  | sha256sum -c -
-chmod +x ~/.local/bin/jj-bolt ~/.local/bin/jj-bolt-git
-```
-
-SHA-256 digests for all `v0.1.0` platform binaries (`.b3` sidecars are also published on the release page; place both `jj-bolt` and `jj-bolt-git` on your `PATH`):
-
-- **Linux `x86_64`:** `jj-bolt` (`8403a626...191af6`), `jj-bolt-git` (`ec64ac3d...0fde2`)
-- **Linux `aarch64`:** `jj-bolt-aarch64-unknown-linux-gnu` (`52d23e9b65c8acd7310fddd289a39e9e761f6a44bbbb0deb8f434ba4c728b882`), `jj-bolt-git-aarch64-unknown-linux-gnu` (`cf0ab60ea60d1a75556fdb018e6be3c7785c235b2e22a7e7e9f0b574d61af6c7`)
-- **macOS Apple Silicon (`aarch64`):** `jj-bolt-aarch64-apple-darwin` (`788cd03c77cc00ed16b34f690f5d480d02a070cb0e00dd4cfb7608739528613a`), `jj-bolt-git-aarch64-apple-darwin` (`b54108747a4275877858fe77c8ead9737cf3b0820be04fa52f342b325517448a`)
-- **Windows `x86_64`:** `jj-bolt-x86_64-pc-windows-gnu.exe` (`1472d9c9110c851e9246e2e388d470cb8ea50eac23fdbefe44daf1495c9d6d92`), `jj-bolt-git-x86_64-pc-windows-gnu.exe` (`8fcaa549eb4cd966e866e96292f4d8fe8ebde1e6061b389ca1a5a9c723a2591e`)
-
-*(Prebuilt binaries are not Authenticode- or codesign-signed; verify the SHA-256 or BLAKE3 digest before running.)*
+*(Prebuilt binaries are not Authenticode- or codesign-signed; verify the published SHA-256 or BLAKE3 digest from the digest-bound release tag before running.)*
 
 ### Option B: Install from crates.io (requires Rust stable, edition 2024)
 
@@ -118,7 +99,7 @@ Read these before relying on `jj-bolt`:
 - **Native SHA-256 Git repos:** `jj-bolt-git` verifies and stamps SHA-256 repositories with 64-hex Git OIDs; the canonical BLAKE3 identity remains 64-hex BLAKE3 in both formats. `jj git clone --object-hash sha256 <remote>` is required for the initial clone because `jj` must create a matching SHA-256 object store before invoking the Git shim.
 - **Environment overrides:** `JJ_BOLT_REAL_GIT` overrides which underlying `git` binary the shim invokes; `JJ_BOLT_SKIP_HOOK=1` bypasses shim verification and stamping (for emergency recovery only).
 - **Client-side verification only (host-resolved SHA-1 pins are not covered):** checks run only where `jj-bolt` executes. GitHub and other Git hosts resolve pins server-side without running `jj-bolt` (so GitHub Actions `uses: org/repo/...@<sha>` pins are verified via [`git-bolt`](https://github.com/servil-software-factory/git-bolt)'s `.bolt/policy` + `.bolt/pins.lock`, not local hooks).
-- **Assurance & verification:** `#![forbid(unsafe_code)]`, Lean 4.36.0 proofs of the cross-boundary provenance parsers (`cd lean && lake build`, checked against Rust via 25 L3 differential conformance vectors in CI), planted-fault controls (`tools/controls.py`), and clean-`$HOME` end-user smoke tests — see [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md).
+- **Assurance & verification:** `#![forbid(unsafe_code)]`, Lean 4 proofs of the cross-boundary provenance parsers (`cd lean && lake build`, pinned in `lean/lean-toolchain` and checked against Rust via L3 differential conformance vectors in CI), planted-fault controls (`tools/controls.py`), and clean-`$HOME` end-user smoke tests — see [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md).
 
 ## License
 
