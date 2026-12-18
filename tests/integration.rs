@@ -4,8 +4,7 @@
 mod require_nextest;
 
 use git_bolt::chain::add_blake3_headers_to_commit;
-use git_bolt::git::{GitRepo, ObjKind, Oid};
-use git_bolt::hex::to_hex;
+use git_bolt::git::{GitOid, GitRepo, ObjKind};
 use git_bolt::hooks::fsck_repo;
 use std::fs;
 use std::io::Write;
@@ -104,7 +103,7 @@ fn setup_jj_user(home: &Path) {
     fs::write(home.join(".config/jj/config.toml"), cfg).unwrap();
 }
 
-fn create_upstream_with_carrying_commit(root: &Path) -> (PathBuf, Oid) {
+fn create_upstream_with_carrying_commit(root: &Path) -> (PathBuf, GitOid) {
     let home = root.join("alice-home");
     let up = root.join("upstream.git");
     let alice = root.join("alice");
@@ -121,9 +120,9 @@ fn create_upstream_with_carrying_commit(root: &Path) -> (PathBuf, Oid) {
     run_git(&alice, &home, &["commit", "-q", "-m", "c1 from git-bolt"]);
 
     let mut repo = GitRepo::open(Some(&alice)).unwrap();
-    let orig = repo.rev_parse("HEAD").unwrap();
+    let orig = repo.rev_parse_oid("HEAD").unwrap();
     let stamped = add_blake3_headers_to_commit(&mut repo, &orig).unwrap();
-    run_git(&alice, &home, &["update-ref", "refs/heads/main", &to_hex(&stamped), &to_hex(&orig)]);
+    run_git(&alice, &home, &["update-ref", "refs/heads/main", &stamped.to_hex(), &orig.to_hex()]);
     run_git(&alice, &home, &["remote", "add", "origin", up.to_str().unwrap()]);
     run_git(&alice, &home, &["push", "-q", "-u", "origin", "main"]);
     (up, stamped)
@@ -165,19 +164,19 @@ fn team_interop_stack_back_to_back_push_and_zero_divergence_fetch() {
 
     // Verify upstream has 4 commits, ALL 4 carrying valid BLAKE3 headers & passing `git-bolt fsck`!
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
-    let fsck_msg = fsck_repo(&mut up_repo).expect("upstream git-bolt fsck must pass cleanly");
+    let fsck_msg = fsck_repo(&mut up_repo, true, None).expect("upstream git-bolt fsck must pass cleanly");
     assert!(fsck_msg.contains("1 carrying tip(s); 4 carrying commit(s) verified"), "unexpected fsck: {fsck_msg}");
 
     let rev_out = run_git(&up, &bob_home, &["rev-list", "--reverse", "refs/heads/main"]);
     let revs: Vec<String> = String::from_utf8_lossy(&rev_out.stdout).lines().map(str::to_owned).collect();
     assert_eq!(revs.len(), 4, "expected 4 commits on upstream main, got {revs:?}");
-    assert_eq!(revs[0], to_hex(&c1_oid), "existing remote commit c1 must NEVER be rewritten");
+    assert_eq!(revs[0], c1_oid.to_hex(), "existing remote commit c1 must NEVER be rewritten");
     for (i, r) in revs.iter().enumerate() {
         let cat = run_git(&up, &bob_home, &["cat-file", "-p", r]);
         let txt = String::from_utf8_lossy(&cat.stdout);
-        assert!(txt.contains("bolt-tree blake3 "), "commit {i} ({r}) missing bolt-tree:\n{txt}");
+        assert!(txt.contains("bolt-links blake3-v3 sha1 t="), "commit {i} ({r}) missing bolt-links:\n{txt}");
         if i > 0 {
-            assert!(txt.contains("bolt-parent blake3 "), "commit {i} ({r}) missing bolt-parent:\n{txt}");
+            assert!(txt.contains(" p="), "commit {i} ({r}) missing parent claim in bolt-links:\n{txt}");
             assert!(txt.contains("change-id "), "jj commit {i} ({r}) must preserve change-id:\n{txt}");
         }
     }
@@ -200,6 +199,74 @@ fn team_interop_stack_back_to_back_push_and_zero_divergence_fetch() {
     assert!(String::from_utf8_lossy(&chk_out.stdout).contains("OK "));
     let cov_out = run_jj(&bob, &bob_home, &["bolt", "coverage"]);
     assert!(String::from_utf8_lossy(&cov_out.stdout).contains("ref tips carry BLAKE3 headers"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v3_id_is_shared_across_the_push_boundary_where_the_historical_id_is_not() {
+    let root = temp_dir("v3-boundary");
+    let (up, _c1_oid) = create_upstream_with_carrying_commit(&root);
+    let home = root.join("bob-home");
+    fs::create_dir_all(&home).unwrap();
+    run_jj(&root, &home, &["config", "set", "--user", "user.name", "Bob"]);
+    run_jj(&root, &home, &["config", "set", "--user", "user.email", "bob@example.com"]);
+    assert!(run_jj_bolt_raw(&root, &home, &["enable", "--user"]).status.success());
+
+    // Bob commits through jj and pushes; his own commit stays unstamped, the remote gets the stamped copy.
+    let bob = root.join("bob");
+    run_jj(&root, &home, &["git", "clone", up.to_str().unwrap(), bob.to_str().unwrap()]);
+    run_jj(&bob, &home, &["bookmark", "track", "main", "--remote", "origin"]);
+    run_jj(&bob, &home, &["new", "main"]);
+    fs::write(bob.join("bob.txt"), "from bob\n").unwrap();
+    run_jj(&bob, &home, &["commit", "-m", "bob's commit"]);
+    run_jj(&bob, &home, &["bookmark", "set", "main", "-r", "@-"]);
+    run_jj(&bob, &home, &["git", "push", "--bookmark", "main"]);
+    let local_raw = String::from_utf8_lossy(&run_jj(&bob, &home, &["bolt", "id", "main"]).stdout).trim().to_owned();
+    let local_v3 = String::from_utf8_lossy(&run_jj(&bob, &home, &["bolt", "id", "--v3", "main"]).stdout).trim().to_owned();
+    let bob_git = PathBuf::from(String::from_utf8_lossy(&run_jj(&bob, &home, &["git", "root"]).stdout).trim());
+    let bob_main = String::from_utf8_lossy(&run_jj(&bob, &home, &["log", "-r", "main", "--no-graph", "-T", "commit_id"]).stdout).trim().to_owned();
+    let bob_raw = String::from_utf8_lossy(&run_git(&root, &home, &["--git-dir", bob_git.to_str().unwrap(), "cat-file", "-p", &bob_main]).stdout).into_owned();
+    assert!(!bob_raw.contains("bolt-links "), "Bob's own commit must stay unstamped:\n{bob_raw}");
+    let up_raw = String::from_utf8_lossy(&run_git(&root, &home, &["--git-dir", up.to_str().unwrap(), "cat-file", "-p", "refs/heads/main"]).stdout).into_owned();
+    assert!(up_raw.contains("bolt-links blake3-v3 sha1 t="), "the remote must hold the stamped copy:\n{up_raw}");
+
+    // Carol reads the stamped copy from the remote.
+    let carol = root.join("carol");
+    run_jj(&root, &home, &["git", "clone", up.to_str().unwrap(), carol.to_str().unwrap()]);
+    let remote_raw = String::from_utf8_lossy(&run_jj(&carol, &home, &["bolt", "id", "main@origin"]).stdout).trim().to_owned();
+    let remote_v3 = String::from_utf8_lossy(&run_jj(&carol, &home, &["bolt", "id", "--v3", "main@origin"]).stdout).trim().to_owned();
+
+    assert!(local_v3.len() == 74 && local_v3.starts_with("blake3-v3:"), "unexpected v3 id: {local_v3:?}");
+    assert_eq!(local_v3, remote_v3, "the v3 ID must be the same on both sides of the push");
+    assert_eq!(local_raw.len(), 64);
+    assert_ne!(local_raw, remote_raw, "the historical ID covers bolt-links, so it differs across the push");
+
+    run_jj(&carol, &home, &["bolt", "check", "main@origin", "--expect", &local_v3]);
+    let raw_across = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &local_raw]);
+    assert!(!raw_across.status.success(), "the historical ID of Bob's unstamped commit must not verify the remote copy");
+
+    let mut wrong_v3 = local_v3.clone();
+    let last = wrong_v3.pop().unwrap();
+    wrong_v3.push(if last == '0' { '1' } else { '0' });
+    let wrong = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &wrong_v3]);
+    assert!(!wrong.status.success(), "a wrong blake3-v3 expectation must fail");
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("blake3-v3 digest mismatch"), "{}", String::from_utf8_lossy(&wrong.stderr));
+    let malformed = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", "blake3-v3:zz"]);
+    assert!(!malformed.status.success(), "a malformed blake3-v3 expectation must fail");
+
+    // A `+blake3-` pin in the name stays an H1 obligation under `--v3`.
+    run_jj(&carol, &home, &["bookmark", "create", &format!("rel+blake3-{remote_raw}"), "-r", "main@origin"]);
+    let pinned = run_jj(&carol, &home, &["bolt", "id", "--v3", &format!("rel+blake3-{remote_raw}")]);
+    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), remote_v3);
+    let zero_pin = format!("bad+blake3-{}", "0".repeat(64));
+    run_jj(&carol, &home, &["bookmark", "create", &zero_pin, "-r", "main@origin"]);
+    let bad_pin = run_jj_bolt_raw(&carol, &home, &["id", "--v3", &zero_pin]);
+    assert!(!bad_pin.status.success(), "a wrong +blake3- pin must fail under --v3 too");
+    assert!(String::from_utf8_lossy(&bad_pin.stderr).contains("BLAKE3 digest mismatch"), "{}", String::from_utf8_lossy(&bad_pin.stderr));
+
+    let unknown = run_jj_bolt_raw(&carol, &home, &["id", "--v4", "main@origin"]);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option for id: --v4"), "{}", String::from_utf8_lossy(&unknown.stderr));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -250,13 +317,13 @@ fn native_sha256_round_trip_push_fetch_and_cli() {
     let up_raw = String::from_utf8(run_git(&up, &home, &["cat-file", "-p", "refs/heads/main"]).stdout).unwrap();
     let tree_oid = up_raw.strip_prefix("tree ").and_then(|s| s.lines().next()).unwrap();
     assert_eq!(tree_oid.len(), 64, "commit tree header must use a 64-hex SHA-256 OID:\n{up_raw}");
-    assert!(up_raw.contains(&format!("bolt-tree blake3 {tree_oid} ")), "missing SHA-256 bolt-tree header:\n{up_raw}");
-    assert!(up_raw.contains("bolt-parent blake3 "), "missing bolt-parent header:\n{up_raw}");
+    assert!(up_raw.contains(&format!("bolt-links blake3-v3 sha256 t={tree_oid}:")), "missing SHA-256 bolt-links header:\n{up_raw}");
+    assert!(up_raw.contains(" p="), "missing parent claim in SHA-256 bolt-links header:\n{up_raw}");
     assert!(up_raw.contains("change-id "), "jj change-id must be preserved:\n{up_raw}");
 
     // git-bolt's format-aware fsck must accept the resulting native SHA-256 chain.
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
-    let fsck_msg = fsck_repo(&mut up_repo).expect("upstream git-bolt fsck must pass on SHA-256");
+    let fsck_msg = fsck_repo(&mut up_repo, true, None).expect("upstream git-bolt fsck must pass on SHA-256");
     assert!(fsck_msg.contains("1 carrying tip(s)"), "unexpected SHA-256 fsck: {fsck_msg}");
     assert!(fsck_msg.contains("2 carrying commit(s) verified"), "unexpected SHA-256 fsck: {fsck_msg}");
 
@@ -311,17 +378,19 @@ fn native_sha256_round_trip_push_fetch_and_cli() {
     let mut forged = String::new();
     let mut replaced = false;
     for line in lines.by_ref() {
-        if let Some(rest) = line.strip_prefix("bolt-tree blake3 ") {
-            let mut parts = rest.split(' ');
-            let claimed_tree = parts.next().unwrap();
-            forged.push_str(&format!("bolt-tree blake3 {claimed_tree} {}\n", "00".repeat(32)));
+        if line.starts_with("bolt-links blake3-v3 ") {
+            let mut chars: Vec<char> = line.chars().collect();
+            let last = chars.len() - 1;
+            chars[last] = if chars[last] == '0' { '1' } else { '0' };
+            forged.extend(chars);
+            forged.push('\n');
             replaced = true;
         } else {
             forged.push_str(line);
             forged.push('\n');
         }
     }
-    assert!(replaced, "could not find bolt-tree header to tamper with");
+    assert!(replaced, "could not find bolt-links header to tamper with");
     let forged_oid = up_repo.hash_object_write_oid(ObjKind::Commit, forged.as_bytes()).unwrap();
     run_git(&up, &home, &["update-ref", "refs/heads/main", &forged_oid.to_hex()]);
 
@@ -379,7 +448,10 @@ fn native_sha256_shallow_plain_boundary_warns_without_fabricating_chain() {
         String::from_utf8_lossy(&push.stderr)
     );
     let raw = String::from_utf8(run_git(&up, &home, &["cat-file", "-p", "refs/heads/main"]).stdout).unwrap();
-    assert!(!raw.contains("bolt-tree blake3 "), "must not fabricate a canonical chain past a shallow plain boundary:\n{raw}");
+    assert!(
+        !raw.contains("bolt-links blake3-v3 ") && !raw.contains("bolt-tree blake3 "),
+        "must not fabricate a canonical chain past a shallow plain boundary:\n{raw}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -398,22 +470,25 @@ fn push_rejects_local_forged_carrying_commit_and_stamps_force_refspecs() {
     // Even though it already carries headers (so stamping does not rewrite it), pushing it
     // through jj-bolt-git MUST fail closed and never publish the invalid chain to upstream.
     let mut bob_repo = GitRepo::open(Some(&bob)).unwrap();
-    let (_, raw_c1) = bob_repo.read_object(&c1_oid).unwrap();
+    let (_, raw_c1) = bob_repo.read_object_oid(&c1_oid).unwrap();
     let raw_s = String::from_utf8(raw_c1).unwrap();
     let mut forged = String::new();
     let mut replaced = false;
     for line in raw_s.lines() {
-        if let Some(rest) = line.strip_prefix("bolt-tree blake3 ") {
-            let tree_hex = rest.split(' ').next().unwrap();
-            forged.push_str(&format!("bolt-tree blake3 {tree_hex} {}\n", "00".repeat(32)));
+        if line.starts_with("bolt-links blake3-v3 ") {
+            let mut chars: Vec<char> = line.chars().collect();
+            let last = chars.len() - 1;
+            chars[last] = if chars[last] == '0' { '1' } else { '0' };
+            forged.extend(chars);
+            forged.push('\n');
             replaced = true;
         } else {
             forged.push_str(line);
             forged.push('\n');
         }
     }
-    assert!(replaced, "expected bolt-tree line on carrying commit");
-    let forged_oid = bob_repo.hash_object_write(ObjKind::Commit, forged.as_bytes()).unwrap();
+    assert!(replaced, "expected bolt-links line on carrying commit");
+    let forged_oid = bob_repo.hash_object_write_oid(ObjKind::Commit, forged.as_bytes()).unwrap();
 
     let forged_push = Command::new(jj_bolt_git_bin())
         .args([
@@ -424,7 +499,7 @@ fn push_rejects_local_forged_carrying_commit_and_stamps_force_refspecs() {
             "--no-verify",
             "--",
             "origin",
-            &format!("{}:refs/heads/forged", to_hex(&forged_oid)),
+            &format!("{}:refs/heads/forged", forged_oid.to_hex()),
         ])
         .env("HOME", &home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -437,13 +512,13 @@ fn push_rejects_local_forged_carrying_commit_and_stamps_force_refspecs() {
     assert!(!up_forged.status.success(), "forged carrying commit must never reach upstream");
 
     // 2. Force-push refspec (`+<oid>:refs/heads/...`) must be stamped rather than silently bypassed.
-    let c1_tree = bob_repo.rev_parse(&format!("{}^{{tree}}", to_hex(&c1_oid))).unwrap();
+    let c1_tree = bob_repo.rev_parse_oid(&format!("{}^{{tree}}", c1_oid.to_hex())).unwrap();
     let plain_child = format!(
         "tree {}\nparent {}\nauthor Bob <bob@example.com> 300 +0000\ncommitter Bob <bob@example.com> 300 +0000\n\nforce child\n",
-        to_hex(&c1_tree),
-        to_hex(&c1_oid)
+        c1_tree.to_hex(),
+        c1_oid.to_hex()
     );
-    let plain_oid = bob_repo.hash_object_write(ObjKind::Commit, plain_child.as_bytes()).unwrap();
+    let plain_oid = bob_repo.hash_object_write_oid(ObjKind::Commit, plain_child.as_bytes()).unwrap();
     let force_push = Command::new(jj_bolt_git_bin())
         .args([
             "--git-dir",
@@ -453,7 +528,7 @@ fn push_rejects_local_forged_carrying_commit_and_stamps_force_refspecs() {
             "--no-verify",
             "--",
             "origin",
-            &format!("+{}:refs/heads/forced", to_hex(&plain_oid)),
+            &format!("+{}:refs/heads/forced", plain_oid.to_hex()),
         ])
         .env("HOME", &home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -461,8 +536,8 @@ fn push_rejects_local_forged_carrying_commit_and_stamps_force_refspecs() {
         .unwrap();
     assert!(force_push.status.success(), "force push failed: {}", String::from_utf8_lossy(&force_push.stderr));
     let up_forced = String::from_utf8(run_git(&up, &home, &["cat-file", "-p", "refs/heads/forced"]).stdout).unwrap();
-    assert!(up_forced.contains("bolt-tree blake3 "), "force-pushed commit must carry bolt-tree:\n{up_forced}");
-    assert!(up_forced.contains("bolt-parent blake3 "), "force-pushed commit must carry bolt-parent:\n{up_forced}");
+    assert!(up_forced.contains("bolt-links blake3-v3 sha1 t="), "force-pushed commit must carry bolt-links:\n{up_forced}");
+    assert!(up_forced.contains(" p="), "force-pushed commit must carry parent claim in bolt-links:\n{up_forced}");
 
     // 3. Exported GIT_OBJECT_DIRECTORY pointing elsewhere must be scrubbed by the shim on fetch.
     let decoy = root.join("decoy-objects");
@@ -493,21 +568,21 @@ fn tampered_fetch_and_clone_fail_closed_and_roll_back_atomically() {
 
     // Poison upstream: create branch `evil` whose commit keeps c1's bolt-tree header but swaps the tree!
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
-    let evil_blob = up_repo.hash_object_write(ObjKind::Blob, b"EVIL PAYLOAD\n").unwrap();
+    let evil_blob = up_repo.hash_object_write_oid(ObjKind::Blob, b"EVIL PAYLOAD\n").unwrap();
     let mut evil_tree_raw = b"100644 hello.txt\0".to_vec();
-    evil_tree_raw.extend_from_slice(&evil_blob);
-    let evil_tree = up_repo.hash_object_write(ObjKind::Tree, &evil_tree_raw).unwrap();
-    let c1_tree = up_repo.rev_parse(&format!("{}^{{tree}}", to_hex(&c1_oid))).unwrap();
-    let raw_c1 = String::from_utf8(up_repo.read_object(&c1_oid).unwrap().1).unwrap();
-    let forged_raw = raw_c1.replace(&to_hex(&c1_tree), &to_hex(&evil_tree));
-    let forged_oid = up_repo.hash_object_write(ObjKind::Commit, forged_raw.as_bytes()).unwrap();
-    run_git(&up, &home, &["update-ref", "refs/heads/evil", &to_hex(&forged_oid)]);
+    evil_tree_raw.extend_from_slice(evil_blob.as_bytes());
+    let evil_tree = up_repo.hash_object_write_oid(ObjKind::Tree, &evil_tree_raw).unwrap();
+    let c1_tree = up_repo.rev_parse_oid(&format!("{}^{{tree}}", c1_oid.to_hex())).unwrap();
+    let raw_c1 = String::from_utf8(up_repo.read_object_oid(&c1_oid).unwrap().1).unwrap();
+    let forged_raw = raw_c1.replace(&c1_tree.to_hex(), &evil_tree.to_hex());
+    let forged_oid = up_repo.hash_object_write_oid(ObjKind::Commit, forged_raw.as_bytes()).unwrap();
+    run_git(&up, &home, &["update-ref", "refs/heads/evil", &forged_oid.to_hex()]);
 
     // 1. Existing `jj` repo runs `jj git fetch` -> MUST fail closed AND roll back `evil` staging ref!
     let fetch_out = run_jj_raw(&bob, &home, &["git", "fetch"]);
     assert!(!fetch_out.status.success(), "jj git fetch must abort on tampered carrying commit!");
     let stderr = String::from_utf8_lossy(&fetch_out.stderr);
-    assert!(stderr.contains("bolt-tree mismatch"), "expected bolt-tree mismatch, got:\n{stderr}");
+    assert!(stderr.contains("bolt-links t mismatch") || stderr.contains("bolt-tree mismatch"), "expected bolt-links/bolt-tree mismatch, got:\n{stderr}");
 
     // Verify atomic rollback: `refs/jj/remote-bookmarks/origin/evil` MUST NOT exist!
     let check_ref = Command::new("git")
@@ -523,10 +598,14 @@ fn tampered_fetch_and_clone_fail_closed_and_roll_back_atomically() {
     assert!(!fresh.join("hello.txt").exists(), "working copy must not be populated on aborted clone");
 
     // 3. `jj-bolt id` on a tampered carrying commit directly inside a repo MUST fail closed (H1)!
-    run_git(&bob, &home, &["fetch", "-q", up.to_str().unwrap(), &format!("{}:refs/heads/forged-local", to_hex(&forged_oid))]);
-    let bad_id = run_jj_bolt_raw(&bob, &home, &["id", &to_hex(&forged_oid)]);
+    run_git(&bob, &home, &["fetch", "-q", up.to_str().unwrap(), &format!("{}:refs/heads/forged-local", forged_oid.to_hex())]);
+    let bad_id = run_jj_bolt_raw(&bob, &home, &["id", &forged_oid.to_hex()]);
     assert!(!bad_id.status.success(), "jj-bolt id must fail closed on forged carrying commit");
-    assert!(String::from_utf8_lossy(&bad_id.stderr).contains("bolt-tree mismatch"));
+    let bad_id_err = String::from_utf8_lossy(&bad_id.stderr);
+    assert!(bad_id_err.contains("bolt-links t mismatch") || bad_id_err.contains("bolt-tree mismatch"), "unexpected stderr:\n{bad_id_err}");
+    let bad_v3 = run_jj_bolt_raw(&bob, &home, &["id", "--v3", &forged_oid.to_hex()]);
+    assert!(!bad_v3.status.success(), "jj-bolt id --v3 must fail closed on forged carrying commit");
+    assert!(String::from_utf8_lossy(&bad_v3.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_v3.stderr));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -552,7 +631,7 @@ fn non_colocated_jj_repo_and_strict_policy_and_disable() {
     run_jj(&bob, &home, &["git", "push", "--bookmark", "main"]);
 
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
-    let fsck_msg = fsck_repo(&mut up_repo).unwrap();
+    let fsck_msg = fsck_repo(&mut up_repo, true, None).unwrap();
     assert!(fsck_msg.contains("1 carrying tip(s); 2 carrying commit(s) verified"), "unexpected fsck: {fsck_msg}");
 
     // Enable `bolt.missing = error` via `jj-bolt policy` in non-colocated repo!
@@ -561,11 +640,11 @@ fn non_colocated_jj_repo_and_strict_policy_and_disable() {
 
     // Add a headerless commit to upstream on branch `plain-only`; fetch MUST fail closed & roll back!
     let up_repo2 = GitRepo::open(Some(&up)).unwrap();
-    let tip = up_repo2.rev_parse("refs/heads/main").unwrap();
-    let tree = up_repo2.rev_parse("refs/heads/main^{tree}").unwrap();
-    let plain_raw = format!("tree {}\nparent {}\nauthor S <s@e> 100 +0000\ncommitter S <s@e> 100 +0000\n\nplain headerless\n", to_hex(&tree), to_hex(&tip));
-    let plain_oid = up_repo2.hash_object_write(ObjKind::Commit, plain_raw.as_bytes()).unwrap();
-    run_git(&up, &home, &["update-ref", "refs/heads/plain-only", &to_hex(&plain_oid)]);
+    let tip = up_repo2.rev_parse_oid("refs/heads/main").unwrap();
+    let tree = up_repo2.rev_parse_oid("refs/heads/main^{tree}").unwrap();
+    let plain_raw = format!("tree {}\nparent {}\nauthor S <s@e> 100 +0000\ncommitter S <s@e> 100 +0000\n\nplain headerless\n", tree.to_hex(), tip.to_hex());
+    let plain_oid = up_repo2.hash_object_write_oid(ObjKind::Commit, plain_raw.as_bytes()).unwrap();
+    run_git(&up, &home, &["update-ref", "refs/heads/plain-only", &plain_oid.to_hex()]);
 
     let fetch_err = run_jj_raw(&bob, &home, &["git", "fetch"]);
     assert!(!fetch_err.status.success(), "bolt.missing=error must reject headerless remote branch");
@@ -575,7 +654,7 @@ fn non_colocated_jj_repo_and_strict_policy_and_disable() {
     let pol_ig = run_jj_bolt_raw(&bob, &home, &["policy", "--missing", "ignore", "--local"]);
     assert!(pol_ig.status.success());
     let wrong_pin = format!("refs/heads/pinned+blake3-{}", "00".repeat(32));
-    run_git(&up, &home, &["update-ref", &wrong_pin, &to_hex(&tip)]);
+    run_git(&up, &home, &["update-ref", &wrong_pin, &tip.to_hex()]);
     let fetch_pin = run_jj_raw(&bob, &home, &["git", "fetch"]);
     assert!(!fetch_pin.status.success(), "wrong +blake3- refname pin must abort fetch even under ignore policy");
     assert!(String::from_utf8_lossy(&fetch_pin.stderr).contains("BLAKE3 digest mismatch"));
@@ -630,19 +709,19 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
     assert_eq!(revs.len(), 2);
     assert_eq!(revs[0], c0_hex, "already-remote plain commit c0 must NEVER be rewritten");
     let cat_c1 = String::from_utf8_lossy(&run_git(&up, &home, &["cat-file", "-p", &revs[1]]).stdout).into_owned();
-    assert!(cat_c1.contains("bolt-tree blake3 "));
-    assert!(cat_c1.contains("bolt-parent blake3 "));
+    assert!(cat_c1.contains("bolt-links blake3-v3 sha1 t="), "expected v3 bolt-links header:\n{cat_c1}");
+    assert!(cat_c1.contains(" p="), "expected parent claim in bolt-links:\n{cat_c1}");
 
     // Verify a commit carrying `gpgsig` is left completely untouched on push!
     let up_repo = GitRepo::open(Some(&up)).unwrap();
-    let tree = up_repo.rev_parse("refs/heads/main^{tree}").unwrap();
+    let tree = up_repo.rev_parse_oid("refs/heads/main^{tree}").unwrap();
     let signed_raw = format!(
         "tree {}\nparent {}\nauthor S <s@e> 200 +0000\ncommitter S <s@e> 200 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n fake\n -----END PGP SIGNATURE-----\n\nsigned commit\n",
-        to_hex(&tree),
+        tree.to_hex(),
         c0_hex
     );
     let bob_repo = GitRepo::open(Some(&bob)).unwrap();
-    let signed_oid = bob_repo.hash_object_write(ObjKind::Commit, signed_raw.as_bytes()).unwrap();
+    let signed_oid = bob_repo.hash_object_write_oid(ObjKind::Commit, signed_raw.as_bytes()).unwrap();
     // Push signed_oid directly via `jj-bolt-git` shim (simulating `jj git push` of a signed commit)!
     let push_signed = Command::new(jj_bolt_git_bin())
         .args([
@@ -653,13 +732,13 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
             "--no-verify",
             "--",
             "origin",
-            &format!("{}:refs/heads/signed-branch", to_hex(&signed_oid)),
+            &format!("{}:refs/heads/signed-branch", signed_oid.to_hex()),
         ])
         .output()
         .unwrap();
     assert!(push_signed.status.success(), "signed push failed: {}", String::from_utf8_lossy(&push_signed.stderr));
     let up_signed = String::from_utf8_lossy(&run_git(&up, &home, &["rev-parse", "refs/heads/signed-branch"]).stdout).trim().to_owned();
-    assert_eq!(up_signed, to_hex(&signed_oid), "gpgsig-signed commit must NOT be modified");
+    assert_eq!(up_signed, signed_oid.to_hex(), "gpgsig-signed commit must NOT be modified");
 
     // Verify a REAL server-rejected push (stale --force-with-lease using an existing commit OID
     // `signed_oid` which differs from remote main's `c0_hex` so `git push` actually runs and gets rejected!)
@@ -671,7 +750,7 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
             "push",
             "--porcelain",
             "--no-verify",
-            &format!("--force-with-lease=refs/heads/main:{}", to_hex(&signed_oid)),
+            &format!("--force-with-lease=refs/heads/main:{}", signed_oid.to_hex()),
             "--",
             "origin",
             &format!("{}:refs/heads/main", revs[1]),
@@ -832,7 +911,7 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
 fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
     let root = temp_dir("audit-hardening");
     let (up, c1_oid) = create_upstream_with_carrying_commit(&root);
-    let c1_hex = to_hex(&c1_oid);
+    let c1_hex = c1_oid.to_hex();
     let home = root.join("home");
     fs::create_dir_all(&home).unwrap();
     run_jj(&root, &home, &["config", "set", "--user", "user.name", "Alice"]);
@@ -841,10 +920,10 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
 
     // Build a forged carrying commit on upstream (swapped tree, stale/mismatched bolt-tree).
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
-    let (_, c1_raw) = up_repo.read_object(&c1_oid).unwrap();
-    let c1_parsed = git_bolt::chain::parse_commit(c1_raw.clone()).unwrap();
-    let evil_blob = up_repo.hash_object_write(ObjKind::Blob, b"EVIL PAYLOAD\n").unwrap();
-    let evil_tree_entry = format!("100644 blob {}\thello.txt\n", to_hex(&evil_blob));
+    let (_, c1_raw) = up_repo.read_object_oid(&c1_oid).unwrap();
+    let c1_parsed = git_bolt::chain::parse_commit_oid(c1_raw.clone(), up_repo.object_format).unwrap();
+    let evil_blob = up_repo.hash_object_write_oid(ObjKind::Blob, b"EVIL PAYLOAD\n").unwrap();
+    let evil_tree_entry = format!("100644 blob {}\thello.txt\n", evil_blob.to_hex());
     let mut mktree = Command::new("git")
         .args(["--git-dir", up.to_str().unwrap(), "mktree"])
         .stdin(std::process::Stdio::piped())
@@ -853,10 +932,10 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
         .unwrap();
     mktree.stdin.as_mut().unwrap().write_all(evil_tree_entry.as_bytes()).unwrap();
     let evil_tree_hex = String::from_utf8_lossy(&mktree.wait_with_output().unwrap().stdout).trim().to_owned();
-    let old_tree_hex = to_hex(&c1_parsed.tree);
+    let old_tree_hex = c1_parsed.tree.to_hex();
     let forged_str = String::from_utf8(c1_raw).unwrap().replace(&old_tree_hex, &evil_tree_hex);
-    let forged_oid = up_repo.hash_object_write(ObjKind::Commit, forged_str.as_bytes()).unwrap();
-    let forged_hex = to_hex(&forged_oid);
+    let forged_oid = up_repo.hash_object_write_oid(ObjKind::Commit, forged_str.as_bytes()).unwrap();
+    let forged_hex = forged_oid.to_hex();
 
     // Clone clean non-colocated repo for C1 & H1 checks.
     let nc = root.join("nc");
@@ -921,12 +1000,12 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
     run_jj(&col, &home, &["tag", "set", "v-local", "-r", "merged"]);
     run_jj(&col, &home, &["git", "push", "--bookmark", "merged"]);
     let up_merged_cat = String::from_utf8_lossy(&run_git(&up, &home, &["cat-file", "-p", "refs/heads/merged"]).stdout).into_owned();
-    assert!(up_merged_cat.contains("bolt-tree blake3 "), "M6: colocated locally-tagged commit must be stamped");
-    assert_eq!(up_merged_cat.matches("bolt-parent blake3 ").count(), 2, "F4: two-parent merge must have 2 bolt-parent headers");
+    assert!(up_merged_cat.contains("bolt-links blake3-v3 sha1 t="), "M6: colocated locally-tagged commit must be stamped:\n{up_merged_cat}");
+    assert_eq!(up_merged_cat.matches(" p=").count(), 2, "F4: two-parent merge must have 2 p= claims:\n{up_merged_cat}");
     let up_p2_cat = String::from_utf8_lossy(&run_git(&up, &home, &["cat-file", "-p", "refs/heads/merged^2"]).stdout).into_owned();
-    assert!(up_p2_cat.contains("bolt-tree blake3 "), "F4: second unpushed merge parent must be reparented to stamped commit");
+    assert!(up_p2_cat.contains("bolt-links blake3-v3 sha1 t="), "F4: second unpushed merge parent must be reparented to stamped commit:\n{up_p2_cat}");
     let mut up_verify_repo = GitRepo::open(Some(&up)).unwrap();
-    git_bolt::hooks::fsck_repo(&mut up_verify_repo).expect("upstream bare repo must pass git-bolt fsck after merge push");
+    git_bolt::hooks::fsck_repo(&mut up_verify_repo, true, None).expect("upstream bare repo must pass git-bolt fsck after merge push");
 
     // F7 & M7: `--expect <zeros>` and `rel+blake3-<zeros>` bookmark name must BOTH fail closed!
     let zeros = "0".repeat(64);
@@ -1054,7 +1133,7 @@ fn audit_m2_m3_m4_shallow_multiremote_and_signed_parent() {
         .unwrap();
     assert!(anc.success(), "M3: pushing child to `other` must keep already-published plain P as ancestor on `other`");
     let other_child_cat = String::from_utf8_lossy(&run_git(&other, &home, &["cat-file", "-p", "refs/heads/topic"]).stdout).into_owned();
-    assert!(other_child_cat.contains("bolt-tree blake3 "), "M3: child commit pushed to `other` must still carry BLAKE3 headers");
+    assert!(other_child_cat.contains("bolt-links blake3-v3 sha1 t="), "M3: child commit pushed to `other` must still carry BLAKE3 headers:\n{other_child_cat}");
 
     // --- M4: Signed commit on unsigned unpushed parent freezes parent (no duplicate publication) ---
     let ws4 = root.join("ws4");

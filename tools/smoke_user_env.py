@@ -8,11 +8,12 @@ end-user workflows:
   1. `jj-bolt enable --user --with-template` (verifies git.executable-path,
      aliases.bolt, bolt_badge template alias, templates.log, and `jj bolt version`)
   2. Bare Git remote + `jj git clone` + commit + `jj git push` carrying
-     `bolt-tree blake3` headers (verified on bare remote + `check`/`id`/`fsck`/`log`)
+     a `bolt-links blake3-v3` header (verified on bare remote + `check`/`id`/`fsck`/`log`)
   3. Second clean clone + `coverage --verbose` (exact N/N carrying, N >= 1) +
-     incremental commit/push + `jj git fetch` verification
-  4. Fail-closed tamper rejection on `jj git fetch` (corrupted `bolt-tree`
-     header rejected with explicit `bolt-tree` mismatch diagnostic, Git
+     incremental commit/push + `jj git fetch` verification against the
+     pushing workspace's `id --v3`
+  4. Fail-closed tamper rejection on `jj git fetch` (corrupted `bolt-links`
+     header rejected with explicit `bolt-links` mismatch diagnostic, Git
      tracking ref AND Jujutsu `main@origin` bookmark both rolled back)
   5. Cross-boundary provenance: `forge-comment` + `verify-forge-comment`
      (pass & tamper rejection), `tag-name`, `patch-headers` + `verify-patch-headers`
@@ -35,6 +36,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+V3_ID_RE = re.compile(r"^blake3-v3:[0-9a-f]{64}$")
 COVERAGE_RE = re.compile(r"(\d+)/(\d+)\s+ref tips carry BLAKE3 headers", re.IGNORECASE)
 SAFE_ENV_KEYS = ("LANG", "LC_ALL", "TZ", "TERM", "USER", "LOGNAME")
 
@@ -154,7 +156,7 @@ def run_smoke(bin_src_dir: Path) -> None:
         _check("jj-bolt" in ver, f"unexpected jj bolt version output: {ver!r}")
         print("[ok] 1. enable --user --with-template & jj bolt version")
 
-        # 2. Bare remote + clone + commit + push carries bolt-tree headers.
+        # 2. Bare remote + clone + commit + push carries a bolt-links header.
         remote = work / "remote.git"
         _run(["git", "init", "--bare", "--initial-branch=main", str(remote)], cwd=work, env=env)
 
@@ -173,14 +175,14 @@ def run_smoke(bin_src_dir: Path) -> None:
         _run(["jj", "git", "push", "--bookmark", "main"], cwd=ws1, env=env)
 
         raw_commit = _run(["git", "--git-dir", str(remote), "cat-file", "-p", "refs/heads/main"], cwd=work, env=env).stdout.decode()
-        _check("bolt-tree blake3 " in raw_commit, f"pushed commit missing bolt-tree header:\n{raw_commit}")
+        _check("bolt-links blake3-v3 sha1 t=" in raw_commit, f"pushed commit missing bolt-links header:\n{raw_commit}")
 
         b3_id = _run(["jj-bolt", "id", "main"], cwd=ws1, env=env).stdout.decode().strip()
         _check(HEX64_RE.match(b3_id) is not None, f"invalid BLAKE3 id: {b3_id!r}")
         _run(["jj-bolt", "check", "main", "--expect", b3_id], cwd=ws1, env=env)
         _run(["jj-bolt", "fsck"], cwd=ws1, env=env)
         _run(["jj-bolt", "log", "-r", "main"], cwd=ws1, env=env)
-        print("[ok] 2. clone/commit/push carries bolt-tree + id/check/fsck/log")
+        print("[ok] 2. clone/commit/push carries bolt-links + id/check/fsck/log")
 
         # 3. Second clean workspace fetches carrying chain cleanly with 100% ref coverage.
         ws2 = work / "ws2"
@@ -199,22 +201,27 @@ def run_smoke(bin_src_dir: Path) -> None:
         b3_id2 = _run(["jj-bolt", "id", "main"], cwd=ws1, env=env).stdout.decode().strip()
         _check(HEX64_RE.match(b3_id2) is not None and b3_id2 != b3_id, f"unexpected second BLAKE3 id: {b3_id2!r}")
 
+        # ws1 keeps its commit unstamped; the remote holds the copy jj-bolt-git stamped on push.
+        # The v3 (H3) ID omits the pushed bolt-links header, so it is the ID both sides share.
+        v3_id2 = _run(["jj-bolt", "id", "--v3", "main"], cwd=ws1, env=env).stdout.decode().strip()
+        _check(V3_ID_RE.match(v3_id2) is not None, f"invalid blake3-v3 id: {v3_id2!r}")
+
         _run(["jj", "git", "fetch"], cwd=ws2, env=env)
-        _run(["jj-bolt", "check", "main@origin", "--expect", b3_id2], cwd=ws2, env=env)
+        _run(["jj-bolt", "check", "main@origin", "--expect", v3_id2], cwd=ws2, env=env)
         _run(["jj-bolt", "fsck"], cwd=ws2, env=env)
         print("[ok] 3. second workspace jj git fetch verifies carrying chain & coverage")
 
-        # 4. Tamper test: corrupt bolt-tree digest on remote -> jj git fetch fails closed
-        #    with a bolt-tree mismatch diagnostic and rolls back both Git and Jujutsu state.
+        # 4. Tamper test: corrupt the bolt-links tree digest on remote -> jj git fetch fails closed
+        #    with a bolt-links mismatch diagnostic and rolls back both Git and Jujutsu state.
         before_tip = _run(["git", "--git-dir", str(remote), "rev-parse", "refs/heads/main"], cwd=work, env=env).stdout.decode().strip()
         raw_tip = _run(["git", "--git-dir", str(remote), "cat-file", "-p", before_tip], cwd=work, env=env).stdout.decode()
         corrupted = re.sub(
-            r"(bolt-tree blake3 [0-9a-f]+ )[0-9a-f]{64}",
+            r"(bolt-links blake3-v3 sha(?:1|256) t=[0-9a-f]+:)[0-9a-f]{64}",
             lambda match: match.group(1) + ("0" * 64 if not match.group(0).endswith("0" * 64) else "f" * 64),
             raw_tip,
             count=1,
         )
-        _check(corrupted != raw_tip, "failed to mutate bolt-tree line")
+        _check(corrupted != raw_tip, "failed to mutate bolt-links line")
         bad_oid = _run(
             ["git", "--git-dir", str(remote), "hash-object", "-t", "commit", "-w", "--stdin"],
             cwd=work,
@@ -227,8 +234,8 @@ def run_smoke(bin_src_dir: Path) -> None:
         err_text = (tamper_proc.stdout + tamper_proc.stderr).decode("utf-8", "replace")
         err_lower = err_text.lower()
         _check(
-            "bolt-tree" in err_lower and "mismatch" in err_lower,
-            f"tamper fetch did not report bolt-tree mismatch diagnostic:\n{err_text}",
+            "bolt-links" in err_lower and "mismatch" in err_lower,
+            f"tamper fetch did not report bolt-links mismatch diagnostic:\n{err_text}",
         )
         ws2_git = Path(_run(["jj", "git", "root"], cwd=ws2, env=env).stdout.decode().strip())
         fetched_ref = _run(["git", "--git-dir", str(ws2_git), "rev-parse", "refs/remotes/origin/main"], cwd=work, env=env).stdout.decode().strip()
@@ -239,7 +246,7 @@ def run_smoke(bin_src_dir: Path) -> None:
             env=env,
         ).stdout.decode().strip()
         _check(jj_origin_tip == before_tip, f"tampered jj main@origin bookmark advanced: got {jj_origin_tip}, want {before_tip}")
-        print("[ok] 4. tampered remote bolt-tree rejected fail-closed with Git & jj rollback")
+        print("[ok] 4. tampered remote bolt-links rejected fail-closed with Git & jj rollback")
 
         # 5. Cross-boundary smuggling commands (pass + tamper fail).
         comment = _run(["jj-bolt", "forge-comment", "main"], cwd=ws1, env=env).stdout
@@ -286,8 +293,8 @@ def run_smoke(bin_src_dir: Path) -> None:
         raw256 = _run(["git", "--git-dir", str(remote256), "cat-file", "-p", "refs/heads/main"], cwd=work, env=env).stdout.decode()
         tree256 = raw256.split("\n", 1)[0].removeprefix("tree ")
         _check(len(tree256) == 64, f"expected a 64-hex SHA-256 tree OID, got {tree256!r}")
-        _check(f"bolt-tree blake3 {tree256} " in raw256, f"missing native SHA-256 bolt-tree header:\n{raw256}")
-        _check("bolt-parent blake3 " in raw256, f"missing SHA-256 bolt-parent header:\n{raw256}")
+        _check(f"bolt-links blake3-v3 sha256 t={tree256}:" in raw256, f"missing native SHA-256 bolt-links header:\n{raw256}")
+        _check(" p=" in raw256, f"missing parent claim in SHA-256 bolt-links header:\n{raw256}")
         _check("change-id " in raw256, f"jj change-id was not preserved in SHA-256 commit:\n{raw256}")
         b3_256 = _run(["jj-bolt", "id", "main"], cwd=ws256, env=env).stdout.decode().strip()
         _check(HEX64_RE.match(b3_256) is not None, f"invalid SHA-256-repo BLAKE3 id: {b3_256!r}")
@@ -297,12 +304,12 @@ def run_smoke(bin_src_dir: Path) -> None:
         _check("git-commit-sha256" in meta256, f"missing SHA-256 release metadata:\n{meta256}")
 
         corrupted256 = re.sub(
-            r"(bolt-tree blake3 [0-9a-f]+ )[0-9a-f]{64}",
+            r"(bolt-links blake3-v3 sha(?:1|256) t=[0-9a-f]+:)[0-9a-f]{64}",
             lambda match: match.group(1) + ("0" * 64 if not match.group(0).endswith("0" * 64) else "f" * 64),
             raw256,
             count=1,
         )
-        _check(corrupted256 != raw256, "failed to mutate SHA-256 bolt-tree line")
+        _check(corrupted256 != raw256, "failed to mutate SHA-256 bolt-links line")
         bad256 = _run(
             ["git", "--git-dir", str(remote256), "hash-object", "-t", "commit", "-w", "--stdin"],
             cwd=work,

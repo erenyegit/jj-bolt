@@ -9,11 +9,11 @@ use crate::boundaries::{
     parse_patch_headers_bytes, upsert_forge_comment, verify_provenance, verify_tree_provenance,
 };
 use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
-use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
+use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
 use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit_oid, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use git_bolt::hooks::{format_verify_report_oid_human, inspect_revision_oid, read_bounded_stdin, set_missing_policy};
+use git_bolt::hooks::{format_inspection_human, inspect_revision_links, read_bounded_stdin, set_missing_policy};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -33,9 +33,10 @@ Core commands:
                                                       configure jj to use jj-bolt-git (default: --user)
   jj-bolt disable [--user | --repo]                   remove jj-bolt config from jj (default: --user)
   jj-bolt fsck                                        verify BLAKE3 chains across all refs in jj's Git store
-  jj-bolt check [<rev>] [--expect <64-hex>] [--no-shallow]  verify a jj revset / Git rev
-  jj-bolt id [<rev>]                                  print verified canonical 64-hex BLAKE3 ID (default: @)
-  jj-bolt log [-r <revset>]                           verify & show bolt-tree status + BLAKE3 IDs beside jj log
+  jj-bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow]  verify a jj revset / Git rev
+  jj-bolt id [<rev>] [--v3]                           print verified canonical 64-hex BLAKE3 ID (default: @);
+                                                      --v3 prints the labeled blake3-v3 ID instead
+  jj-bolt log [-r <revset>]                           verify & show bolt-* status + BLAKE3 IDs beside jj log
   jj-bolt coverage [--verbose]                        report ref tips carrying BLAKE3 headers
   jj-bolt policy --missing ignore|warn|error [--local | --global]  set bolt.missing policy (default: --local)
   jj-bolt version
@@ -457,7 +458,7 @@ fn walk_verified_refs(
         }
         if enforce_pins {
             let pin = extract_blake3_pin_from_refname(refname)?;
-            if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, MissingPolicy::Ignore, false, &mut session)? {
+            if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, MissingPolicy::Ignore, &mut session).map_err(|e| e.to_string())? {
                 visit(refname, carries, pin.is_some())?;
             }
         } else {
@@ -468,7 +469,7 @@ fn walk_verified_refs(
             };
             let rep = verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, false, &mut session)
                 .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-            visit(refname, rep.tip_carries_lines, false)?;
+            visit(refname, rep.tip_carries_lines(), false)?;
         }
     }
     Ok(())
@@ -525,10 +526,42 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_id(args: &[String]) -> Result<i32, String> {
-    let rev = parse_optional_single_rev(args, "usage: jj-bolt id [<rev>]")?;
+    const USAGE: &str = "usage: jj-bolt id [<rev>] [--v3]";
+    let mut rev: Option<String> = None;
+    let mut v3 = false;
+    for a in args {
+        match a.as_str() {
+            "--v3" => v3 = true,
+            other if other.starts_with('-') => return Err(format!("unknown option for id: {other}")),
+            other => set_optional_rev(&mut rev, other, USAGE)?,
+        }
+    }
+    let rev = rev.as_deref().unwrap_or("@");
+    if v3 {
+        println!("blake3-v3:{}", load_verified_v3_id(rev)?.to_hex());
+        return Ok(0);
+    }
     let p = load_verified_provenance(rev)?;
     println!("{}", to_hex(&p.commit_b3));
     Ok(0)
+}
+
+/// The labeled `blake3-v3` (H3) commit ID of `rev`, as `git bolt id --v3` prints it.
+///
+/// H3 omits the `bolt-links` header that `jj-bolt-git` adds on push, so a local
+/// unstamped commit and the stamped commit the remote receives share one H3 ID,
+/// while their historical H1 IDs differ. A `+blake3-` pin in the name stays an H1
+/// obligation and is still enforced.
+fn load_verified_v3_id(rev: &str) -> Result<H3Digest, String> {
+    let pin = extract_pin_from_jj_rev_arg(rev)?;
+    let resolved = Jj::resolve_rev(rev)?;
+    let git_root = Jj::git_root()?;
+    let mut repo = GitRepo::open(Some(&git_root))?;
+    let (report, links) = inspect_revision_links(&mut repo, &resolved, pin.as_ref(), None, false, false).map_err(|e| e.to_string())?;
+    if let Some(msg) = report.status.failure_message() {
+        return Err(msg.to_owned());
+    }
+    links.and_then(|l| l.digest).ok_or_else(|| "v3 measurement unavailable: incomplete or ambiguous history".to_owned())
 }
 
 /// Extract an optional `+blake3-<64-hex>` pin from a `jj` bookmark/tag name
@@ -546,6 +579,7 @@ fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<[u8; 32]>, String> {
 fn cmd_check(args: &[String]) -> Result<i32, String> {
     let mut rev: Option<String> = None;
     let mut expected: Option<[u8; 32]> = None;
+    let mut expected_v3: Option<H3Digest> = None;
     let mut no_shallow = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -553,11 +587,15 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             "--expect" => {
                 i += 1;
                 let h = args.get(i).ok_or("--expect requires 64-hex BLAKE3 digest")?;
-                expected = Some(decode_lower_hex::<32>(h)?);
+                if let Some(hex) = h.strip_prefix("blake3-v3:") {
+                    expected_v3 = Some(H3Digest::from_hex(hex)?);
+                } else {
+                    expected = Some(decode_lower_hex::<32>(h)?);
+                }
             }
             "--no-shallow" => no_shallow = true,
             other if other.starts_with('-') => return Err(format!("unknown option for check: {other}")),
-            other => set_optional_rev(&mut rev, other, "usage: jj-bolt check [<rev>] [--expect <64-hex>] [--no-shallow]")?,
+            other => set_optional_rev(&mut rev, other, "usage: jj-bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow]")?,
         }
         i += 1;
     }
@@ -569,11 +607,12 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
     let resolved = Jj::resolve_rev(rev_s)?;
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    let report = inspect_revision_oid(&mut repo, &resolved, merged_expected.as_ref(), no_shallow, false)?;
+    let (report, links) =
+        inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), expected_v3.as_ref(), no_shallow, false).map_err(|e| e.to_string())?;
     if let Some(msg) = report.status.failure_message() {
         return Err(msg.to_owned());
     }
-    println!("{}", format_verify_report_oid_human(&resolved, &report)?);
+    println!("{}", format_inspection_human(&resolved, &report, links.as_ref()));
     Ok(0)
 }
 
@@ -617,7 +656,7 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
         let (badge, b3_short) = match verify_commit_chain_in_session_oid(&mut repo, &ctx, &oid, None, true, &mut session) {
             Ok(rep) => {
                 let b3 = rep.digest.map(|d| to_hex(&d)[..12].to_owned()).unwrap_or_else(|| "????????????".into());
-                (if rep.tip_carries_lines { "bolt" } else { "plain" }, b3)
+                (if rep.tip_carries_lines() { "bolt" } else { "plain" }, b3)
             }
             Err(e) => {
                 had_tamper = true;

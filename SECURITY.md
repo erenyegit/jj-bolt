@@ -9,7 +9,7 @@ Please report suspected security defects privately via [GitHub Security Advisori
 ## Scope
 
 In scope (for both native Git SHA-1 and SHA-256 repositories):
-- Tampered `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits slipping past `jj git fetch`, `jj git clone`, `jj git push`, `jj bolt check`, `jj bolt id`, or `jj bolt fsck`.
+- Tampered `bolt-links` / `bolt-tree` / `bolt-parent` / `bolt-gitlink` commits slipping past `jj git fetch`, `jj git clone`, `jj git push`, `jj bolt check`, `jj bolt id`, or `jj bolt fsck`.
 - False acceptance of tampered or conflicting cross-boundary provenance in `verify-forge-comment` or `verify-patch-headers`.
 - Failed verification failing to roll back staging refs before `jj` imports them.
 - Accidental modification of `gpgsig`-signed commits (or their unpushed ancestors) or already-published remote commits on `jj git push`.

@@ -32,7 +32,7 @@ FAULTS = [
     (
         "skip_push_stamping",
         "src/shim.rs",
-        "            let stamped_oid = match add_blake3_headers_to_commit_oid_typed(&mut repo, &target_oid) {",
+        "            let stamped_oid = match add_blake3_headers_to_commit(&mut repo, &target_oid) {",
         "            let stamped_oid = match Ok::<_, git_bolt::chain::ChainError>(target_oid) {",
     ),
     (
@@ -64,6 +64,18 @@ FAULTS = [
         "src/boundaries.rs",
         "            if prev != &parsed {\n                return Err(\"conflicting bolt:v1 comments found in document\".into());\n            }",
         "            let _ = (prev, &parsed);",
+    ),
+    (
+        "ignore_check_v3_expectation",
+        "src/cli.rs",
+        "inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), expected_v3.as_ref(), no_shallow, false)",
+        "inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), { let _ = &expected_v3; None }, no_shallow, false)",
+    ),
+    (
+        "id_v3_prints_historical_id",
+        "src/cli.rs",
+        "        println!(\"blake3-v3:{}\", load_verified_v3_id(rev)?.to_hex());",
+        "        println!(\"blake3-v3:{}\", to_hex(&load_verified_provenance(rev)?.commit_b3));",
     ),
 ]
 

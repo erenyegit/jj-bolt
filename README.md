@@ -8,7 +8,7 @@
 
 > **Read the full team story in [WHY.md](WHY.md)** — how one `jj` user adopts `jj-bolt` frictionlessly today and later saves both their own bacon and their Git-using colleagues' bacon (companion to [`git-bolt`'s "Maya, Sam, and Dana" story](https://github.com/servil-software-factory/git-bolt/blob/main/README.md#how-it-works-on-a-real-team-maya-sam-and-dana) and [`git-bolt/DESIGN.md`](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md)).
 
-Git-backed `jj` repositories use Git's SHA-1 (SHA1DC) or SHA-256 object IDs on disk and on the wire. `jj-bolt` weaves an independent 256-bit BLAKE3 integrity layer (`bolt-tree`, `bolt-parent`, `bolt-gitlink`) into your Git commits at `jj git push` time and verifies it automatically on `jj git fetch` and `jj git clone` — with **near-zero friction**:
+Git-backed `jj` repositories use Git's SHA-1 (SHA1DC) or SHA-256 object IDs on disk and on the wire. `jj-bolt` weaves an independent 256-bit BLAKE3 integrity layer (`git-bolt`'s `bolt-links` header) into your Git commits at `jj git push` time and verifies it automatically on `jj git fetch` and `jj git clone` — with **near-zero friction**:
 
 - **Native SHA-1 and SHA-256 repositories:** 40-hex SHA-1 and 64-hex SHA-256 Git OIDs are handled natively, including canonical tree encoding, ref rollback, state/leases, `fsck`, `id`, `log`, and release metadata. For a SHA-256 clone, pass `jj git clone --object-hash sha256` so `jj` creates a matching repository.
 - **Zero Git upgrade needed:** unlike `git-bolt` (which currently requires Git 2.56+ native `[hook]` config), `jj-bolt` plugs directly into Jujutsu's built-in `git.executable-path` setting and works out of the box on stock macOS Apple Git (2.54) and Ubuntu/Debian Git (2.53).
@@ -58,7 +58,7 @@ log = 'bolt_badge(self) ++ builtin_log_compact(self)'
 From then on, keep typing plain `jj`:
 
 1. **`jj git clone` / `jj git fetch`:** `jj-bolt-git` runs real `git fetch --porcelain`, verifies every updated remote bookmark and tag ref's BLAKE3 chain (enforcing `bolt.missing` and any `+blake3-<64-hex>` digest-bound refnames), and **atomically rolls back all updated staging refs** if any verification fails — aborting before `jj` imports a single tampered commit or writes a single file.
-2. **`jj git push`:** `jj-bolt-git` finds unpushed local commits (never touching already-published remote history or `gpgsig`-signed commits), stamps them in topological order with `bolt-tree` / `bolt-parent` / `bolt-gitlink` headers (preserving `change-id`), pushes the stamped commits, and records confirmed `(remote, ref)` leases so subsequent pushes work seamlessly even before your next `jj git fetch`.
+2. **`jj git push`:** `jj-bolt-git` finds unpushed local commits (never touching already-published remote history or `gpgsig`-signed commits), stamps them in topological order with `git-bolt`'s `bolt-links blake3-v3` header (preserving `change-id`), pushes the stamped commits, and records confirmed `(remote, ref)` leases so subsequent pushes work seamlessly even before your next `jj git fetch`.
 
 ## Everyday commands
 
@@ -68,9 +68,9 @@ Once enabled, you can invoke `jj-bolt` directly or via `jj bolt ...`:
 jj-bolt enable [--user | --repo | --print | --config <path>] [--with-template]  # configure jj (default: --user)
 jj-bolt disable [--user | --repo]                   # restore prior git.executable-path & clean managed config
 jj bolt fsck                                        # verify BLAKE3 chains across all refs in jj's Git store
-jj bolt log [-r <revset>]                           # verify invisible bolt-tree headers & print short BLAKE3 IDs
-jj bolt id [<rev>]                                  # print verified canonical 64-hex BLAKE3 ID (default: @)
-jj bolt check [<rev>] [--expect <64-hex>] [--no-shallow]
+jj bolt log [-r <revset>]                           # verify invisible bolt-* headers & print short BLAKE3 IDs
+jj bolt id [<rev>] [--v3]                           # print verified canonical 64-hex BLAKE3 ID (default: @); --v3: blake3-v3:<64-hex>
+jj bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow]
 jj bolt coverage [--verbose]                        # summarize ref tips carrying BLAKE3 headers
 jj bolt policy --missing ignore|warn|error [--repo | --user]  # --local/--global also accepted
 jj bolt version
@@ -92,6 +92,7 @@ Read these before relying on `jj-bolt`:
 
 - **Stamping happens on `jj git push`, not locally:** local unpushed commits in `jj` remain plain until pushed (avoiding overhead and stale headers while rewriting drafts).
 - **Commit OID changes on push (and amend-before-fetch workflow note):** because `bolt-*` headers are added on push, the pushed commit gets a new Git object ID (SHA-1 or SHA-256) while keeping the same `jj` `change-id`. Your next `jj git fetch` automatically evolves your local commit(s) to the pushed Git OID with zero divergence **when you haven't rewritten the commit in between**. If you amend a pushed commit *before* running `jj git fetch`, `jj` will see both your local rewrite and the remote stamped commit as divergent copies of the same change; to avoid that, either run `jj git fetch` before amending a pushed commit or run `jj git push` again first. (Back-to-back pushes and `jj git push --deleted` before fetching work transparently via local lease translation in `<git-dir>/jj-bolt-state`.)
+- **Two IDs, and only one survives the push:** `jj bolt id` prints the historical (H1) ID, which covers the `bolt-links` header that `jj git push` adds, so your unpushed local commit and the stamped copy on the remote have different H1 IDs. `jj bolt id --v3` prints the `blake3-v3` (H3) ID, which omits that header and is the same on both sides; compare across a push with `jj bolt check <rev> --expect blake3-v3:<64-hex>`. `forge-comment`, `patch-headers` and `tag-name` still carry H1 IDs: until `jj git fetch` brings the stamped copy into your workspace, a comment or patch headers made from your local commit fail a full check against the pushed copy (their `--tree-only` checks still pass), and `tag-name` gives the pushed copy a different name.
 - **Colocated plain `git fetch`:** in a colocated repo, `jj-bolt` intercepts `jj git fetch` / `jj git push`, not direct `git fetch` / `git pull` commands. If you also run plain `git` commands in a colocated repo, enable [`git-bolt`](https://github.com/servil-software-factory/git-bolt) (`git bolt enable --local`) alongside `jj-bolt`.
 - **Signed commits (`gpgsig` / `gpgsig-sha256`):** signed commits — and all of their unpushed ancestors in the same push batch — are left untouched so existing cryptographic signatures are never invalidated (if `git.sign-on-push = true` signs every commit, no `bolt-*` headers are attached).
 - **Shallow clones over plain history:** if a push reaches a `.git/shallow` boundary over unstamped (pre-bolt) history, `jj-bolt` cannot compute canonical parent digests without fabricating incompatible IDs; it warns and pushes unstamped under `ignore`/`warn`, and fails closed under `bolt.missing = error`.

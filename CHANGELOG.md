@@ -2,6 +2,11 @@
 
 All notable changes to `jj-bolt` are documented in this file.
 
+## Unreleased
+
+- Built on `git-bolt = "=4.0.0"`. Pushed commits now carry `git-bolt`'s `bolt-links blake3-v3` header instead of `bolt-tree` / `bolt-parent`.
+- `jj-bolt id --v3` prints the labeled `blake3-v3` (H3) ID and `jj-bolt check --expect blake3-v3:<64-hex>` verifies it, as in `git bolt id --v3` / `git bolt check`. H3 is the ID a local unpushed commit shares with its stamped copy on the remote (#30). `forge-comment`, `patch-headers` and `tag-name` still use H1.
+
 ## 0.1.0 — 2026-12-13 (Initial Pre-1.0 Release)
 
 ### Features

@@ -35,7 +35,7 @@ All morning, Nadia works the way `jj` users work — creating anonymous commits,
 
 When Nadia finishes a 3-commit stack and runs `jj git push`:
 
-1. `jj-bolt-git` quietly stamps her unpushed commits in topological order with `git-bolt`'s invisible `bolt-tree` and `bolt-parent` 256-bit BLAKE3 headers — preserving every `change-id`, so when she runs `jj git fetch` later, `jj` reconciles her pushed commits with **zero divergence**.
+1. `jj-bolt-git` quietly stamps her unpushed commits in topological order with `git-bolt`'s invisible `bolt-links` 256-bit BLAKE3 header — preserving every `change-id`, so when she runs `jj git fetch` later, `jj` reconciles her pushed commits with **zero divergence**.
 2. Because Sam likes clicking GitHub's **"Squash and merge"** button (which creates a brand-new server-side commit and strips raw Git headers), Nadia's PR push alias also tucks an invisible HTML comment into her PR description:
    ```sh
    gh pr edit --body "$(gh pr view --json body --jq .body | jj bolt forge-comment --upsert @-)"
@@ -63,7 +63,7 @@ Panic sweeps engineering Slack channels everywhere. Teams running plain Git ask 
 On Nadia's team, **her 30-second Monday setup saves both her bacon and her Git-using colleagues' bacon**:
 
 1. **Every commit Nadia pushed — and every plain Git commit Sam wrote underneath them — is already anchored under 256-bit BLAKE3.**
-   Because `bolt-parent` chains hashes recursively down the commit DAG, a carrying commit Nadia pushed on top of Sam's plain commits locked Sam's entire file tree and ancestor history into 256-bit BLAKE3 the moment Nadia pushed. Any swapped file, directory, or parent commit under a colliding SHA-1 anywhere in that history lights up immediately.
+   Because the BLAKE3 parent claims in each `bolt-links` header chain hashes recursively down the commit DAG, a carrying commit Nadia pushed on top of Sam's plain commits locked Sam's entire file tree and ancestor history into 256-bit BLAKE3 the moment Nadia pushed. Any swapped file, directory, or parent commit under a colliding SHA-1 anywhere in that history lights up immediately.
 2. **Her Git-using colleagues don't have to install `jj` to verify a single byte.**
    Maya, Dana, and now Sam run plain `git bolt fsck` (and Nadia runs `jj bolt fsck`). Because `jj-bolt` and `git-bolt` share one canonical BLAKE3 specification, Maya and Sam's Git tooling verifies every commit Nadia ever pushed from Jujutsu as a native citizen.
 3. **Even Sam's GitHub "Squash and merge" commits are provable.**

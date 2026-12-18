@@ -20,9 +20,7 @@
 
 use crate::state::{BoltState, BoltStateLock};
 use git_bolt::canonical::{ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
-use git_bolt::chain::{
-    ChainErrorKind, CommitClassOid, VerifySession, add_blake3_headers_to_commit_oid_typed, parse_commit_oid, verify_commit_chain_in_session_oid,
-};
+use git_bolt::chain::{ChainErrorKind, CommitClassOid, VerifySession, add_blake3_headers_to_commit, parse_commit_oid, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git_with, scrubbed_git_cmd};
 use git_bolt::hex::extract_blake3_pin_from_refname;
 pub use git_bolt::hooks::{MissingPolicy, load_missing_policy};
@@ -430,7 +428,7 @@ fn verify_fetched_ref(
 ) -> Result<(), String> {
     let dst_ref = u.dst_ref_str()?;
     let pin = extract_blake3_pin_from_refname(dst_ref)?;
-    let Some(carries) = verify_single_ref(repo, ctx, dst_ref, &u.new_oid, MissingPolicy::Ignore, false, session)? else {
+    let Some(carries) = verify_single_ref(repo, ctx, dst_ref, &u.new_oid, MissingPolicy::Ignore, session).map_err(|e| e.to_string())? else {
         return Ok(());
     };
     if !carries
@@ -778,7 +776,7 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation, sub_idx:
             let target_oid = if let Some(rep_bytes) = reparented { repo.hash_object_write_oid(ObjKind::Commit, &rep_bytes)? } else { orig_oid };
             // M2: Handle `.git/shallow` truncation over plain (pre-bolt) history directly
             // via structured `ChainErrorKind::ShallowBoundary` from `git-bolt`.
-            let stamped_oid = match add_blake3_headers_to_commit_oid_typed(&mut repo, &target_oid) {
+            let stamped_oid = match add_blake3_headers_to_commit(&mut repo, &target_oid) {
                 Ok(oid) => oid,
                 Err(e) if e.kind == ChainErrorKind::ShallowBoundary => {
                     let msg = format!(
