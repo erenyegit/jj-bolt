@@ -252,6 +252,14 @@ fn v3_id_is_shared_across_the_push_boundary_where_the_historical_id_is_not() {
     let wrong = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &wrong_v3]);
     assert!(!wrong.status.success(), "a wrong blake3-v3 expectation must fail");
     assert!(String::from_utf8_lossy(&wrong.stderr).contains("blake3-v3 digest mismatch"), "{}", String::from_utf8_lossy(&wrong.stderr));
+    // Repeated `--expect` values must agree, as in `git bolt check`.
+    let same_twice = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &local_v3, "--expect", &local_v3]);
+    assert!(same_twice.status.success(), "{}", String::from_utf8_lossy(&same_twice.stderr));
+    for (first, second) in [(&local_v3, &wrong_v3), (&remote_raw, &local_raw)] {
+        let conflict = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", first, "--expect", second]);
+        assert!(!conflict.status.success(), "conflicting --expect values must fail");
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --expect digests"), "{}", String::from_utf8_lossy(&conflict.stderr));
+    }
     let malformed = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", "blake3-v3:zz"]);
     assert!(!malformed.status.success(), "a malformed blake3-v3 expectation must fail");
 

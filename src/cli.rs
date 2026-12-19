@@ -588,9 +588,11 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
                 i += 1;
                 let h = args.get(i).ok_or("--expect requires 64-hex BLAKE3 digest")?;
                 if let Some(hex) = h.strip_prefix("blake3-v3:") {
-                    expected_v3 = Some(H3Digest::from_hex(hex)?);
+                    let dig = H3Digest::from_hex(hex)?;
+                    expected_v3 = agree(expected_v3, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", a.to_hex(), b.to_hex()))?;
                 } else {
-                    expected = Some(decode_lower_hex::<32>(h)?);
+                    let dig = decode_lower_hex::<32>(h)?;
+                    expected = agree(expected, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
                 }
             }
             "--no-shallow" => no_shallow = true,

@@ -72,6 +72,18 @@ FAULTS = [
         "inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), { let _ = &expected_v3; None }, no_shallow, false)",
     ),
     (
+        "accept_conflicting_check_expect_v3",
+        "src/cli.rs",
+        "expected_v3 = agree(expected_v3, Some(dig), |a, b| format!(\"conflicting --expect digests: {} vs {}\", a.to_hex(), b.to_hex()))?;",
+        "expected_v3 = Some(dig);",
+    ),
+    (
+        "accept_conflicting_check_expect",
+        "src/cli.rs",
+        "expected = agree(expected, Some(dig), |a, b| format!(\"conflicting --expect digests: {} vs {}\", to_hex(a), to_hex(b)))?;",
+        "expected = Some(dig);",
+    ),
+    (
         "id_v3_prints_historical_id",
         "src/cli.rs",
         "        println!(\"blake3-v3:{}\", load_verified_v3_id(rev)?.to_hex());",
