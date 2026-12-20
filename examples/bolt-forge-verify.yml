@@ -1,4 +1,5 @@
-# Example GitHub Actions workflow for verifying invisible `<!-- bolt:v1 ... -->`
+# Example GitHub Actions workflow for verifying invisible `<!-- bolt:v2 ... -->`
+# (or legacy `<!-- bolt:v1 ... -->`)
 # PR comments across BOTH pull-request pushes and GitHub's "Squash and merge".
 #
 # Copy into `.github/workflows/bolt-forge-verify.yml` and pin `jj-bolt` to a
@@ -25,6 +26,7 @@ jobs:
 
       - name: Install jj + jj-bolt (pin --rev to a reviewed commit in production)
         run: |
+          # f72a899 predates bolt:v2 and only reads bolt:v1 comments: pin a revision with bolt:v2 support.
           cargo install --locked --git https://github.com/servil-software-factory/jj-bolt --rev f72a899
           curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz -o /tmp/jj.tgz
           echo "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7  /tmp/jj.tgz" | sha256sum -c -
@@ -40,10 +42,10 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          if printf '%s' "$PR_BODY" | grep -q '<!-- bolt:v1 '; then
+          if printf '%s' "$PR_BODY" | grep -Eq '<!-- bolt:v[12] '; then
             printf '%s' "$PR_BODY" | jj-bolt verify-forge-comment "$HEAD_SHA"
           else
-            echo "::notice::PR carries no bolt:v1 comment (change to exit 1 to require it)"
+            echo "::notice::PR carries no bolt comment (change to exit 1 to require it)"
           fi
 
       - name: Verify squashed tree on main after GitHub Squash & Merge
@@ -61,8 +63,8 @@ jobs:
             exit 0
           fi
           PR_BODY=$(gh api "repos/${{ github.repository }}/commits/${COMMIT_SHA}/pulls" --jq '.[0].body // ""')
-          if printf '%s' "$PR_BODY" | grep -q '<!-- bolt:v1 '; then
+          if printf '%s' "$PR_BODY" | grep -Eq '<!-- bolt:v[12] '; then
             printf '%s' "$PR_BODY" | jj-bolt verify-forge-comment "$COMMIT_SHA" --tree-only
           else
-            echo "::notice::Merged commit has no associated bolt:v1 PR comment"
+            echo "::notice::Merged commit has no associated bolt PR comment"
           fi

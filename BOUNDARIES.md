@@ -34,7 +34,7 @@ Output shows `[bolt ]` (verified carrying), `[plain]` (no headers), or `[FAIL ]`
 
 ---
 
-## 2. Web forges & Squash-Merge PRs (`<!-- bolt:v1 ... -->`)
+## 2. Web forges & Squash-Merge PRs (`<!-- bolt:v2 ... -->`)
 
 GitHub's **"Squash and merge"** button creates a brand-new commit on the server and **strips custom `bolt-*` headers** from the PR's commits. However, the squashed commit's **tree** is identical to the PR tip's tree.
 
@@ -43,11 +43,13 @@ Emit or **idempotently upsert** an invisible Markdown HTML comment into your PR 
 ```sh
 # Print the comment once:
 jj bolt forge-comment @-
-# <!-- bolt:v1 commit=<64-hex> tree=<64-hex> parents=<64-hex,...|none> -->
+# <!-- bolt:v2 commit=b3:<52-crockford> tree=b3:<52-crockford> parents=b3:<52-crockford>,...|none -->
 
 # Or idempotently update an existing GitHub PR description in one line (safe to re-run after force-push!):
 gh pr edit --body "$(gh pr view --json body --jq .body | jj bolt forge-comment @- --upsert)"
 ```
+
+The values are git-bolt 5's stamp-invariant H3 IDs (the commit value is what `jj bolt id` prints), so a comment made before `jj git push` still matches the stamped copy on the remote. The tree value is the H3 tree digest `git bolt id --tree` prints.
 
 Verify the PR tip (full commit + tree + parents) or the resulting GitHub Squash & Merge commit (`--tree-only`):
 
@@ -55,14 +57,16 @@ Verify the PR tip (full commit + tree + parents) or the resulting GitHub Squash 
 gh pr view 123 --json body --jq .body | jj bolt verify-forge-comment main --tree-only
 ```
 
+`verify-forge-comment` also accepts the read-only legacy `<!-- bolt:v1 commit=<64-hex> tree=<64-hex> parents=<64-hex,...|none> -->` (H1) comments that earlier releases wrote. The H1 commit digest covers the `bolt-links` header `jj git push` adds, so a `bolt:v1` comment made from an unpushed commit only passes `--tree-only` against the pushed copy. `--upsert` replaces either version.
+
 Automate verification in CI across both PR pushes and Squash & Merge using the ready-to-copy GitHub Actions workflow in **[`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml)**.
 
 ### Honest downsides of invisible web-forge comments (and mitigations)
 1. **Editable by anyone with PR edit rights** (or a compromised forge): relying on an unsigned HTML comment inside a PR body means relying on the forge account and audit log unless it is mirrored externally or bound by a signed commit or digest-bound release tag (`<tag>+b3-<52-crockford>`).
 2. **Stale after force-pushes:** if you push a new commit to the PR without updating the HTML comment, `verify-forge-comment` will (correctly!) fail closed until refreshed. *Mitigation:* use `jj bolt forge-comment --upsert` in your push alias so refreshing is a single idempotent command.
 3. **Hidden from human reviewers:** invisible Markdown comments don't clutter the PR, which also means humans don't notice if the comment was omitted or stripped unless CI checks for it. *Mitigation:* enforce it in CI with [`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml).
-4. **Visible in raw Markdown / notification emails / edit history:** anyone editing the PR description sees the raw `<!-- bolt:v1 ... -->` line.
-5. **Conflicting duplicates rejected:** `parse_forge_comment` scans the whole document and fails closed if two conflicting `<!-- bolt:v1 ... -->` blocks appear, preventing a second comment from fooling verification.
+4. **Visible in raw Markdown / notification emails / edit history:** anyone editing the PR description sees the raw `<!-- bolt:v2 ... -->` line.
+5. **Conflicting duplicates rejected:** `parse_forge_comment` scans the whole document and fails closed if two conflicting `<!-- bolt:v2 ... -->` / `<!-- bolt:v1 ... -->` blocks appear (a `bolt:v1` and a `bolt:v2` block together count as conflicting), preventing a second comment from fooling verification.
 
 ---
 
@@ -72,13 +76,10 @@ Automate verification in CI across both PR pushes and Squash & Merge using the r
 
 ```sh
 jj bolt patch-headers @-
-# X-Bolt-Version: 1
-# X-Bolt-Commit: blake3
-#  <64-hex>
-# X-Bolt-Tree: blake3
-#  <64-hex>
-# X-Bolt-Parent: blake3
-#  <64-hex>
+# X-Bolt-Version: 2
+# X-Bolt-Commit: b3:<52-crockford>
+# X-Bolt-Tree: b3:<52-crockford>
+# X-Bolt-Parent: b3:<52-crockford>
 ```
 
 Verify an emailed patch against the exact commit or against a rebased/applied `git am` commit (`--tree-only`):
@@ -88,7 +89,7 @@ jj bolt verify-patch-headers main < 0001-fix.patch
 jj bolt verify-patch-headers main --tree-only < 0001-fix.patch
 ```
 
-Headers are emitted folded below 78 columns per RFC 5322 (unfolded single-line headers are also accepted), and the parser operates on raw bytes up to the first blank header-body separator line so binary or non-UTF-8 patch bodies never break verification and body text cannot spoof `X-Bolt-*` headers.
+Each header line stays within 78 columns per RFC 5322 (folded headers are also accepted). The values are the same H3 IDs as in forge comments, so headers made before `jj git push` match the stamped copy. Legacy `X-Bolt-Version: 1` headers (`blake3 <64-hex>`, H1) are still accepted read-only; one message must use one digest form throughout. The parser operates on raw bytes up to the first blank header-body separator line so binary or non-UTF-8 patch bodies never break verification and body text cannot spoof `X-Bolt-*` headers.
 
 ---
 
@@ -109,12 +110,13 @@ Emit verified, ready-to-use metadata snippets for all four downstream artifact f
 
 ```sh
 jj bolt release-meta main --format all        # prints all four below
-jj bolt release-meta main --format oci        # docker/podman --annotation dev.servil.blake3.*
-jj bolt release-meta main --format intoto     # in-toto / SLSA DigestSet JSON ("blake3": "...")
+jj bolt release-meta main --format oci        # docker/podman --annotation dev.servil.blake3.* and dev.servil.b3.*
+jj bolt release-meta main --format intoto     # in-toto / SLSA DigestSet JSON ("blake3": "...") plus bolt_*_b3
 jj bolt release-meta main --format cargo      # Cargo.toml [package.metadata.bolt] (preserved in .crate!)
 jj bolt release-meta main --format pyproject  # pyproject.toml [tool.bolt] (PEP 518 reserved!)
 ```
 
+- **Two digest families:** every format carries git-bolt 5's H3 commit ID (what `jj bolt id` prints) and H3 tree digest (what `git bolt id --tree` prints) as `b3:<52-crockford>`, after the legacy H1 `blake3` keys: `dev.servil.b3.git-commit` / `dev.servil.b3.git-tree` annotations, `"bolt_commit_b3"` / `"bolt_tree_b3"` next to the in-toto `DigestSet`, and `git-commit-b3` / `git-tree-b3` in Cargo and Python metadata. The H3 values are the same before and after `jj git push`; the H1 commit digest covers the `bolt-links` header the push adds, so the `blake3` commit keys differ between a local commit and its pushed copy.
 - **OCI / Docker / Podman:** `dev.servil.blake3.git-commit` and `dev.servil.blake3.git-tree` annotations are preserved verbatim by Docker Hub, GHCR, ECR, `docker`, `podman`, `containerd`, and Kubernetes, and silently ignored by stock clients.
 - **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys. `jj-bolt` emits the Git OID key matching the repository's object format (`sha1` or `sha256`) alongside `"blake3"`, where `"blake3"` is the canonical `git-bolt-blake3-v1` commit digest (`b3_commit`, see [`git-bolt` `SPEC.md §5`](https://github.com/servil-software-factory/git-bolt/blob/main/SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries)), not a raw file hash.
 - **Native SHA-256 metadata:** for SHA-256 repositories, Cargo/Python metadata uses `git-commit-sha256 = "<64-hex>"` and in-toto uses `"sha256": "<64-hex>"`; SHA-1 repositories keep the original `git-commit-sha1` / `"sha1"` names for compatibility.
