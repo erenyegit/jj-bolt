@@ -36,7 +36,7 @@ FAULTS = [
         "            let stamped_oid = match Ok::<_, git_bolt::chain::ChainError>(target_oid) {",
     ),
     (
-        "skip_id_verification",
+        "skip_provenance_verification",
         "src/boundaries.rs",
         "    let rep = verify_commit_chain_oid(repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;\n    let commit_b3 = rep.digest.ok_or_else(|| \"missing verified commit BLAKE3 digest\".to_string())?;",
         "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest_oid(repo, &ctx, &commit_oid, &mut c0).map_err(|e| e.message)?;",
@@ -66,28 +66,40 @@ FAULTS = [
         "            let _ = (prev, &parsed);",
     ),
     (
-        "ignore_check_v3_expectation",
+        "ignore_check_id_expectation",
         "src/cli.rs",
-        "inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), expected_v3.as_ref(), no_shallow, false)",
-        "inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), { let _ = &expected_v3; None }, no_shallow, false)",
-    ),
-    (
-        "accept_conflicting_check_expect_v3",
-        "src/cli.rs",
-        "expected_v3 = agree(expected_v3, Some(dig), |a, b| format!(\"conflicting --expect digests: {} vs {}\", a.to_hex(), b.to_hex()))?;",
-        "expected_v3 = Some(dig);",
+        "inspect_revision_links(&mut repo, &resolved, expected_h1.as_ref(), expected_h3.as_ref(), no_shallow, false)",
+        "inspect_revision_links(&mut repo, &resolved, expected_h1.as_ref(), { let _ = &expected_h3; None }, no_shallow, false)",
     ),
     (
         "accept_conflicting_check_expect",
         "src/cli.rs",
-        "expected = agree(expected, Some(dig), |a, b| format!(\"conflicting --expect digests: {} vs {}\", to_hex(a), to_hex(b)))?;",
-        "expected = Some(dig);",
+        "agree(expected_h3, Some(dig), |a, b| format!(\"conflicting --expect digests: b3:{} vs b3:{}\", a.to_crockford(), b.to_crockford()))?;",
+        "Some(dig);",
     ),
     (
-        "id_v3_prints_historical_id",
+        "accept_conflicting_check_expect_legacy_h1",
         "src/cli.rs",
-        "        println!(\"blake3-v3:{}\", load_verified_v3_id(rev)?.to_hex());",
-        "        println!(\"blake3-v3:{}\", to_hex(&load_verified_provenance(rev)?.commit_b3));",
+        "agree(expected_h1, Some(dig), |a, b| format!(\"conflicting legacy --expect digests: blake3:{} vs blake3:{}\", to_hex(a), to_hex(b)))?;",
+        "Some(dig);",
+    ),
+    (
+        "id_prints_legacy_h1",
+        "src/cli.rs",
+        "    println!(\"{}\", load_verified_id(rev.as_deref().unwrap_or(\"@\"))?.to_crockford());",
+        "    println!(\"{}\", git_bolt::base32::to_crockford_32(&load_verified_provenance(rev.as_deref().unwrap_or(\"@\"))?.commit_b3));",
+    ),
+    (
+        "skip_pre_push_b3_pin_check",
+        "src/shim.rs",
+        "    if let Some(CommitDigestPin::H3(expected)) = pin {",
+        "    if let Some(CommitDigestPin::H3(expected)) = pin.filter(|_| false) {",
+    ),
+    (
+        "skip_provenance_b3_pin_check",
+        "src/cli.rs",
+        "        Some(CommitDigestPin::H3(expected)) => {\n            let actual = verify_commit_v3_oid(",
+        "        Some(CommitDigestPin::H3(expected)) if false => {\n            let actual = verify_commit_v3_oid(",
     ),
 ]
 

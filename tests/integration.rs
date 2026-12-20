@@ -96,6 +96,19 @@ fn run_jj_bolt_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .expect("spawn jj-bolt")
 }
 
+/// Legacy H1 (`git-bolt-blake3-v1`) commit digest, which git-bolt 5 no longer
+/// prints but still verifies read-only (`--expect <64-hex>`, `+blake3-` pins).
+fn legacy_h1(git_dir: &Path, rev: &str) -> String {
+    let mut repo = GitRepo::open(Some(git_dir)).unwrap();
+    let oid = repo.rev_parse_oid(rev).unwrap();
+    let rep = git_bolt::chain::verify_commit_chain_oid(&mut repo, &git_bolt::canonical::ContextKeys::new(), &oid, None, true, true).unwrap();
+    git_bolt::hex::to_hex(&rep.digest.unwrap())
+}
+
+fn is_b3_id(s: &str) -> bool {
+    s.len() == 52 && git_bolt::base32::is_lower_crockford(s)
+}
+
 fn setup_jj_user(home: &Path) {
     fs::create_dir_all(home.join(".config/jj")).unwrap();
     let shim_escaped = jj_bolt_git_bin().display().to_string().replace('\\', "\\\\");
@@ -194,7 +207,7 @@ fn team_interop_stack_back_to_back_push_and_zero_divergence_fetch() {
     assert!(String::from_utf8_lossy(&fsck_jj.stdout).contains("verified cleanly"));
     let id_out = run_jj(&bob, &bob_home, &["bolt", "id", "main"]);
     let b3_id = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
-    assert_eq!(b3_id.len(), 64);
+    assert!(is_b3_id(&b3_id), "unexpected id: {b3_id:?}");
     let chk_out = run_jj(&bob, &bob_home, &["bolt", "check", "main", "--expect", &b3_id, "--no-shallow"]);
     assert!(String::from_utf8_lossy(&chk_out.stdout).contains("OK "));
     let cov_out = run_jj(&bob, &bob_home, &["bolt", "coverage"]);
@@ -204,7 +217,7 @@ fn team_interop_stack_back_to_back_push_and_zero_divergence_fetch() {
 }
 
 #[test]
-fn v3_id_is_shared_across_the_push_boundary_where_the_historical_id_is_not() {
+fn id_is_shared_across_the_push_boundary_where_the_legacy_h1_id_is_not() {
     let root = temp_dir("v3-boundary");
     let (up, _c1_oid) = create_upstream_with_carrying_commit(&root);
     let home = root.join("bob-home");
@@ -222,8 +235,7 @@ fn v3_id_is_shared_across_the_push_boundary_where_the_historical_id_is_not() {
     run_jj(&bob, &home, &["commit", "-m", "bob's commit"]);
     run_jj(&bob, &home, &["bookmark", "set", "main", "-r", "@-"]);
     run_jj(&bob, &home, &["git", "push", "--bookmark", "main"]);
-    let local_raw = String::from_utf8_lossy(&run_jj(&bob, &home, &["bolt", "id", "main"]).stdout).trim().to_owned();
-    let local_v3 = String::from_utf8_lossy(&run_jj(&bob, &home, &["bolt", "id", "--v3", "main"]).stdout).trim().to_owned();
+    let local_id = String::from_utf8_lossy(&run_jj(&bob, &home, &["bolt", "id", "main"]).stdout).trim().to_owned();
     let bob_git = PathBuf::from(String::from_utf8_lossy(&run_jj(&bob, &home, &["git", "root"]).stdout).trim());
     let bob_main = String::from_utf8_lossy(&run_jj(&bob, &home, &["log", "-r", "main", "--no-graph", "-T", "commit_id"]).stdout).trim().to_owned();
     let bob_raw = String::from_utf8_lossy(&run_git(&root, &home, &["--git-dir", bob_git.to_str().unwrap(), "cat-file", "-p", &bob_main]).stdout).into_owned();
@@ -234,47 +246,64 @@ fn v3_id_is_shared_across_the_push_boundary_where_the_historical_id_is_not() {
     // Carol reads the stamped copy from the remote.
     let carol = root.join("carol");
     run_jj(&root, &home, &["git", "clone", up.to_str().unwrap(), carol.to_str().unwrap()]);
-    let remote_raw = String::from_utf8_lossy(&run_jj(&carol, &home, &["bolt", "id", "main@origin"]).stdout).trim().to_owned();
-    let remote_v3 = String::from_utf8_lossy(&run_jj(&carol, &home, &["bolt", "id", "--v3", "main@origin"]).stdout).trim().to_owned();
+    let remote_id = String::from_utf8_lossy(&run_jj(&carol, &home, &["bolt", "id", "main@origin"]).stdout).trim().to_owned();
 
-    assert!(local_v3.len() == 74 && local_v3.starts_with("blake3-v3:"), "unexpected v3 id: {local_v3:?}");
-    assert_eq!(local_v3, remote_v3, "the v3 ID must be the same on both sides of the push");
-    assert_eq!(local_raw.len(), 64);
-    assert_ne!(local_raw, remote_raw, "the historical ID covers bolt-links, so it differs across the push");
+    assert!(is_b3_id(&local_id), "unexpected id: {local_id:?}");
+    assert_eq!(local_id, remote_id, "the ID must be the same on both sides of the push");
+    let local_h1 = legacy_h1(&bob_git, &bob_main);
+    let remote_h1 = legacy_h1(&up, "refs/heads/main");
+    assert_ne!(local_h1, remote_h1, "the legacy H1 ID covers bolt-links, so it differs across the push");
 
-    run_jj(&carol, &home, &["bolt", "check", "main@origin", "--expect", &local_v3]);
-    let raw_across = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &local_raw]);
-    assert!(!raw_across.status.success(), "the historical ID of Bob's unstamped commit must not verify the remote copy");
+    // `--expect` takes the same forms as `git bolt check --expect` in git-bolt 5.
+    run_jj(&carol, &home, &["bolt", "check", "main@origin", "--expect", &local_id]);
+    run_jj(&carol, &home, &["bolt", "check", "main@origin", "--expect", &format!("b3:{local_id}")]);
+    run_jj(&carol, &home, &["bolt", "check", "main@origin", "--expect", &remote_h1]);
+    run_jj(&carol, &home, &["bolt", "check", "main@origin", "--expect", &format!("blake3:{remote_h1}")]);
+    let h1_across = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &local_h1]);
+    assert!(!h1_across.status.success(), "the legacy H1 ID of Bob's unstamped commit must not verify the remote copy");
 
-    let mut wrong_v3 = local_v3.clone();
-    let last = wrong_v3.pop().unwrap();
-    wrong_v3.push(if last == '0' { '1' } else { '0' });
-    let wrong = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &wrong_v3]);
-    assert!(!wrong.status.success(), "a wrong blake3-v3 expectation must fail");
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("blake3-v3 digest mismatch"), "{}", String::from_utf8_lossy(&wrong.stderr));
+    let mut wrong_id = local_id.clone();
+    let first = wrong_id.remove(0);
+    wrong_id.insert(0, if first == '0' { '1' } else { '0' });
+    let wrong = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &wrong_id]);
+    assert!(!wrong.status.success(), "a wrong ID expectation must fail");
+    assert!(String::from_utf8_lossy(&wrong.stderr).contains("digest mismatch"), "{}", String::from_utf8_lossy(&wrong.stderr));
     // Repeated `--expect` values must agree, as in `git bolt check`.
-    let same_twice = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &local_v3, "--expect", &local_v3]);
+    let same_twice = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", &local_id, "--expect", &format!("b3:{local_id}")]);
     assert!(same_twice.status.success(), "{}", String::from_utf8_lossy(&same_twice.stderr));
-    for (first, second) in [(&local_v3, &wrong_v3), (&remote_raw, &local_raw)] {
+    for (first, second) in [(&local_id, &wrong_id), (&remote_h1, &local_h1)] {
         let conflict = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", first, "--expect", second]);
         assert!(!conflict.status.success(), "conflicting --expect values must fail");
-        assert!(String::from_utf8_lossy(&conflict.stderr).contains("conflicting --expect digests"), "{}", String::from_utf8_lossy(&conflict.stderr));
+        assert!(String::from_utf8_lossy(&conflict.stderr).contains("--expect digests"), "{}", String::from_utf8_lossy(&conflict.stderr));
     }
-    let malformed = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", "blake3-v3:zz"]);
-    assert!(!malformed.status.success(), "a malformed blake3-v3 expectation must fail");
+    for malformed in ["zz", "b3:zz", &format!("blake3-v3:{remote_h1}"), &local_id.to_uppercase()] {
+        let out = run_jj_bolt_raw(&carol, &home, &["check", "main@origin", "--expect", malformed]);
+        assert!(!out.status.success(), "a malformed expectation {malformed:?} must fail");
+    }
 
-    // A `+blake3-` pin in the name stays an H1 obligation under `--v3`.
-    run_jj(&carol, &home, &["bookmark", "create", &format!("rel+blake3-{remote_raw}"), "-r", "main@origin"]);
-    let pinned = run_jj(&carol, &home, &["bolt", "id", "--v3", &format!("rel+blake3-{remote_raw}")]);
-    assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), remote_v3);
-    let zero_pin = format!("bad+blake3-{}", "0".repeat(64));
-    run_jj(&carol, &home, &["bookmark", "create", &zero_pin, "-r", "main@origin"]);
-    let bad_pin = run_jj_bolt_raw(&carol, &home, &["id", "--v3", &zero_pin]);
-    assert!(!bad_pin.status.success(), "a wrong +blake3- pin must fail under --v3 too");
-    assert!(String::from_utf8_lossy(&bad_pin.stderr).contains("BLAKE3 digest mismatch"), "{}", String::from_utf8_lossy(&bad_pin.stderr));
+    // `+b3-` pins and read-only legacy `+blake3-` pins in the name are both enforced.
+    for pin in [format!("rel+b3-{remote_id}"), format!("old+blake3-{remote_h1}")] {
+        run_jj(&carol, &home, &["bookmark", "create", &pin, "-r", "main@origin"]);
+        let pinned = run_jj(&carol, &home, &["bolt", "id", &pin]);
+        assert_eq!(String::from_utf8_lossy(&pinned.stdout).trim(), remote_id);
+        run_jj(&carol, &home, &["bolt", "check", &pin]);
+    }
+    for zero_pin in [format!("bad+b3-{}", "0".repeat(52)), format!("bad+blake3-{}", "0".repeat(64))] {
+        run_jj(&carol, &home, &["bookmark", "create", &zero_pin, "-r", "main@origin"]);
+        let bad_pin = run_jj_bolt_raw(&carol, &home, &["id", &zero_pin]);
+        assert!(!bad_pin.status.success(), "a wrong pin {zero_pin:?} must fail");
+        assert!(String::from_utf8_lossy(&bad_pin.stderr).contains("digest mismatch"), "{}", String::from_utf8_lossy(&bad_pin.stderr));
+    }
 
-    let unknown = run_jj_bolt_raw(&carol, &home, &["id", "--v4", "main@origin"]);
-    assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option for id: --v4"), "{}", String::from_utf8_lossy(&unknown.stderr));
+    for removed in ["--v3", "--v4"] {
+        let unknown = run_jj_bolt_raw(&carol, &home, &["id", removed, "main@origin"]);
+        assert!(!unknown.status.success());
+        assert!(
+            String::from_utf8_lossy(&unknown.stderr).contains(&format!("unknown option for id: {removed}")),
+            "{}",
+            String::from_utf8_lossy(&unknown.stderr)
+        );
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -348,7 +377,7 @@ fn native_sha256_round_trip_push_fetch_and_cli() {
 
     let id = run_jj_bolt_raw(&bob, &home, &["id", "main"]);
     assert!(id.status.success(), "jj-bolt id failed: {}", String::from_utf8_lossy(&id.stderr));
-    assert_eq!(String::from_utf8_lossy(&id.stdout).trim().len(), 64);
+    assert!(is_b3_id(String::from_utf8_lossy(&id.stdout).trim()));
 
     let fsck = run_jj_bolt_raw(&bob, &home, &["fsck"]);
     assert!(fsck.status.success(), "jj-bolt fsck failed: {}", String::from_utf8_lossy(&fsck.stderr));
@@ -605,15 +634,19 @@ fn tampered_fetch_and_clone_fail_closed_and_roll_back_atomically() {
     assert!(!clone_out.status.success(), "jj git clone must abort on tampered carrying commit!");
     assert!(!fresh.join("hello.txt").exists(), "working copy must not be populated on aborted clone");
 
-    // 3. `jj-bolt id` on a tampered carrying commit directly inside a repo MUST fail closed (H1)!
+    // 3. `jj-bolt id` and `tag-name` on a tampered carrying commit directly inside a repo MUST fail closed!
     run_git(&bob, &home, &["fetch", "-q", up.to_str().unwrap(), &format!("{}:refs/heads/forged-local", forged_oid.to_hex())]);
     let bad_id = run_jj_bolt_raw(&bob, &home, &["id", &forged_oid.to_hex()]);
     assert!(!bad_id.status.success(), "jj-bolt id must fail closed on forged carrying commit");
     let bad_id_err = String::from_utf8_lossy(&bad_id.stderr);
-    assert!(bad_id_err.contains("bolt-links t mismatch") || bad_id_err.contains("bolt-tree mismatch"), "unexpected stderr:\n{bad_id_err}");
-    let bad_v3 = run_jj_bolt_raw(&bob, &home, &["id", "--v3", &forged_oid.to_hex()]);
-    assert!(!bad_v3.status.success(), "jj-bolt id --v3 must fail closed on forged carrying commit");
-    assert!(String::from_utf8_lossy(&bad_v3.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_v3.stderr));
+    assert!(bad_id_err.contains("bolt-links t mismatch"), "unexpected stderr:\n{bad_id_err}");
+    let bad_tag = run_jj_bolt_raw(&bob, &home, &["tag-name", "v1.0.0", &forged_oid.to_hex()]);
+    assert!(!bad_tag.status.success(), "jj-bolt tag-name must fail closed on forged carrying commit");
+    assert!(String::from_utf8_lossy(&bad_tag.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_tag.stderr));
+    // `release-meta`, `forge-comment` and `patch-headers` share the provenance path.
+    let bad_meta = run_jj_bolt_raw(&bob, &home, &["release-meta", &forged_oid.to_hex()]);
+    assert!(!bad_meta.status.success(), "jj-bolt release-meta must fail closed on forged carrying commit");
+    assert!(String::from_utf8_lossy(&bad_meta.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_meta.stderr));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -658,14 +691,16 @@ fn non_colocated_jj_repo_and_strict_policy_and_disable() {
     assert!(!fetch_err.status.success(), "bolt.missing=error must reject headerless remote branch");
     assert!(String::from_utf8_lossy(&fetch_err.stderr).contains("no BLAKE3 bolt headers"));
 
-    // Test `+blake3-<wrong>` refname pin rejection under default `ignore` policy!
+    // Test `+b3-<wrong>` and legacy `+blake3-<wrong>` refname pin rejection under default `ignore` policy!
     let pol_ig = run_jj_bolt_raw(&bob, &home, &["policy", "--missing", "ignore", "--local"]);
     assert!(pol_ig.status.success());
-    let wrong_pin = format!("refs/heads/pinned+blake3-{}", "00".repeat(32));
-    run_git(&up, &home, &["update-ref", &wrong_pin, &tip.to_hex()]);
-    let fetch_pin = run_jj_raw(&bob, &home, &["git", "fetch"]);
-    assert!(!fetch_pin.status.success(), "wrong +blake3- refname pin must abort fetch even under ignore policy");
-    assert!(String::from_utf8_lossy(&fetch_pin.stderr).contains("BLAKE3 digest mismatch"));
+    for wrong_pin in [format!("refs/heads/pinned+b3-{}", "0".repeat(52)), format!("refs/heads/pinned+blake3-{}", "00".repeat(32))] {
+        run_git(&up, &home, &["update-ref", &wrong_pin, &tip.to_hex()]);
+        let fetch_pin = run_jj_raw(&bob, &home, &["git", "fetch"]);
+        assert!(!fetch_pin.status.success(), "wrong refname pin {wrong_pin:?} must abort fetch even under ignore policy");
+        assert!(String::from_utf8_lossy(&fetch_pin.stderr).contains("digest mismatch"), "{}", String::from_utf8_lossy(&fetch_pin.stderr));
+        run_git(&up, &home, &["update-ref", "-d", &wrong_pin]);
+    }
 
     // Test `jj-bolt enable` preserves & `disable` restores a custom pre-existing `git.executable-path`!
     let home2 = root.join("restore-home");
@@ -813,10 +848,10 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     run_jj(&bob, &home, &["new", "main@origin"]);
     fs::write(bob.join("live.txt"), "v1\n").unwrap();
     let id1 = String::from_utf8_lossy(&run_jj_bolt_raw(&bob, &home, &["id", "@"]).stdout).trim().to_owned();
-    assert_eq!(id1.len(), 64);
+    assert!(is_b3_id(&id1), "unexpected id: {id1:?}");
     fs::write(bob.join("live.txt"), "v2-modified\n").unwrap();
     let id2 = String::from_utf8_lossy(&run_jj_bolt_raw(&bob, &home, &["id", "@"]).stdout).trim().to_owned();
-    assert_eq!(id2.len(), 64);
+    assert!(is_b3_id(&id2), "unexpected id: {id2:?}");
     assert_ne!(id1, id2, "jj-bolt id @ must snapshot working copy so edits change ID immediately");
 
     // 3. Push topic bookmark, then DELETE it with `jj git push --deleted` BEFORE fetching (lease translation on delete)!
@@ -891,12 +926,13 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     let tag_out = run_jj_bolt_raw(&bob, &home, &["tag-name", "v1.0.0", "@"]);
     assert!(tag_out.status.success());
     let tag_name = String::from_utf8_lossy(&tag_out.stdout).trim().to_owned();
-    assert!(tag_name.starts_with("v1.0.0+blake3-"));
+    let at_id = String::from_utf8_lossy(&run_jj_bolt_raw(&bob, &home, &["id", "@"]).stdout).trim().to_owned();
+    assert_eq!(tag_name, format!("v1.0.0+b3-{at_id}"), "tag-name must bind the same ID `jj-bolt id` prints");
     run_jj(&bob, &home, &["bookmark", "create", &tag_name, "-r", "@"]);
     let jj_log_badge = run_jj(&bob, &home, &["log", "--color=never", "-r", "@"]);
     assert!(
         String::from_utf8_lossy(&jj_log_badge.stdout).contains("[bolt] "),
-        "3-line template-alias must render [bolt] badge on +blake3- bookmark: {}",
+        "3-line template-alias must render [bolt] badge on +b3- bookmark: {}",
         String::from_utf8_lossy(&jj_log_badge.stdout)
     );
     let rm_out = run_jj_bolt_raw(&bob, &home, &["release-meta", "@", "--format", "all"]);
@@ -1015,15 +1051,17 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
     let mut up_verify_repo = GitRepo::open(Some(&up)).unwrap();
     git_bolt::hooks::fsck_repo(&mut up_verify_repo, true, None).expect("upstream bare repo must pass git-bolt fsck after merge push");
 
-    // F7 & M7: `--expect <zeros>` and `rel+blake3-<zeros>` bookmark name must BOTH fail closed!
-    let zeros = "0".repeat(64);
-    let bad_expect = run_jj_bolt_raw(&col, &home, &["check", "main@origin", "--expect", &zeros]);
-    assert!(!bad_expect.status.success(), "F7: wrong --expect digest must fail closed");
-    let bad_pin_bm = format!("rel+blake3-{zeros}");
-    run_jj(&col, &home, &["bookmark", "create", &bad_pin_bm, "-r", "main@origin"]);
-    let bad_pin_chk = run_jj_bolt_raw(&col, &home, &["check", &bad_pin_bm]);
-    assert!(!bad_pin_chk.status.success(), "M7: wrong +blake3- pin in bookmark name must fail closed");
-    run_jj(&col, &home, &["bookmark", "delete", &bad_pin_bm]);
+    // F7 & M7: `--expect <zeros>` and `rel+b3-<zeros>` / `rel+blake3-<zeros>` bookmark names must ALL fail closed!
+    for zeros in ["0".repeat(52), "0".repeat(64)] {
+        let bad_expect = run_jj_bolt_raw(&col, &home, &["check", "main@origin", "--expect", &zeros]);
+        assert!(!bad_expect.status.success(), "F7: wrong --expect digest must fail closed");
+    }
+    for bad_pin_bm in [format!("rel+b3-{}", "0".repeat(52)), format!("rel+blake3-{}", "0".repeat(64))] {
+        run_jj(&col, &home, &["bookmark", "create", &bad_pin_bm, "-r", "main@origin"]);
+        let bad_pin_chk = run_jj_bolt_raw(&col, &home, &["check", &bad_pin_bm]);
+        assert!(!bad_pin_chk.status.success(), "M7: wrong pin in bookmark name {bad_pin_bm:?} must fail closed");
+        run_jj(&col, &home, &["bookmark", "delete", &bad_pin_bm]);
+    }
 
     // M8: After fetching the stamped remote refs back, `policy --missing error` + `jj-bolt fsck`
     // must pass even though local `refs/jj/keep/*` refs point at plain local commits!
@@ -1213,21 +1251,25 @@ fn audit_pin_enforcement_on_cli_and_push_and_shallow_tree_only() {
     assert!(fc_out.status.success(), "forge-comment failed: {}", String::from_utf8_lossy(&fc_out.stderr));
     let good_fc = String::from_utf8_lossy(&fc_out.stdout).trim().to_owned();
 
-    // 1. Mismatched `+blake3-...` bookmark pin must fail closed on `id`, `release-meta`, and `git push`.
-    let bad_pin_name = format!("rel+blake3-{}", "0".repeat(64));
-    run_jj(&ws, &home, &["bookmark", "create", &bad_pin_name, "-r", "main@origin"]);
+    // 1. Mismatched `+b3-...` / legacy `+blake3-...` bookmark pins must fail closed on `id`, `release-meta`, and `git push`.
+    for bad_pin_name in [format!("rel+b3-{}", "0".repeat(52)), format!("rel+blake3-{}", "0".repeat(64))] {
+        run_jj(&ws, &home, &["bookmark", "create", &bad_pin_name, "-r", "main@origin"]);
 
-    let id_bad = run_jj_bolt_raw(&ws, &home, &["id", &bad_pin_name]);
-    assert!(!id_bad.status.success(), "id must reject mismatched +blake3- pin");
-    assert!(String::from_utf8_lossy(&id_bad.stderr).contains("pin mismatch"), "stderr={}", String::from_utf8_lossy(&id_bad.stderr));
+        let id_bad = run_jj_bolt_raw(&ws, &home, &["id", &bad_pin_name]);
+        assert!(!id_bad.status.success(), "id must reject mismatched pin {bad_pin_name:?}");
+        assert!(String::from_utf8_lossy(&id_bad.stderr).contains("digest mismatch"), "stderr={}", String::from_utf8_lossy(&id_bad.stderr));
 
-    let rm_bad = run_jj_bolt_raw(&ws, &home, &["release-meta", &bad_pin_name]);
-    assert!(!rm_bad.status.success(), "release-meta must reject mismatched +blake3- pin");
+        let rm_bad = run_jj_bolt_raw(&ws, &home, &["release-meta", &bad_pin_name]);
+        assert!(!rm_bad.status.success(), "release-meta must reject mismatched pin {bad_pin_name:?}");
+        assert!(String::from_utf8_lossy(&rm_bad.stderr).contains("pin mismatch"), "stderr={}", String::from_utf8_lossy(&rm_bad.stderr));
 
-    let push_bad = run_jj_raw(&ws, &home, &["git", "push", "-b", &bad_pin_name]);
-    assert!(!push_bad.status.success(), "push must reject mismatched +blake3- destination ref pin");
-    let up_refs = String::from_utf8_lossy(&run_git(&up, &home, &["for-each-ref"]).stdout).into_owned();
-    assert!(!up_refs.contains(&bad_pin_name), "mismatched pinned ref must not be published: {up_refs}");
+        let push_bad = run_jj_raw(&ws, &home, &["git", "push", "-b", &bad_pin_name]);
+        assert!(!push_bad.status.success(), "push must reject mismatched destination ref pin {bad_pin_name:?}");
+        assert!(String::from_utf8_lossy(&push_bad.stderr).contains("digest mismatch"), "stderr={}", String::from_utf8_lossy(&push_bad.stderr));
+        let up_refs = String::from_utf8_lossy(&run_git(&up, &home, &["for-each-ref"]).stdout).into_owned();
+        assert!(!up_refs.contains(&bad_pin_name), "mismatched pinned ref must not be published: {up_refs}");
+        run_jj(&ws, &home, &["bookmark", "delete", &bad_pin_name]);
+    }
 
     // 2. `--tree-only` forge-comment verification must succeed on a `--depth 1` shallow clone
     //    whose plain parent commit is absent locally.
@@ -1236,6 +1278,16 @@ fn audit_pin_enforcement_on_cli_and_push_and_shallow_tree_only() {
     run_jj(&root, &home, &["git", "clone", "--colocate", "--depth", "1", &file_up, sh.to_str().unwrap()]);
     let v_tree = run_jj_bolt_raw(&sh, &home, &["verify-forge-comment", "main@origin", "--tree-only", "--text", &good_fc]);
     assert!(v_tree.status.success(), "--tree-only must verify tree digest on shallow clone: stderr={}", String::from_utf8_lossy(&v_tree.stderr));
+
+    // 3. A correct `+b3-` pin is accepted by `release-meta` and published by `git push`.
+    let main_id = String::from_utf8_lossy(&run_jj(&ws, &home, &["bolt", "id", "main@origin"]).stdout).trim().to_owned();
+    let good_pin_name = format!("rel+b3-{main_id}");
+    run_jj(&ws, &home, &["bookmark", "create", &good_pin_name, "-r", "main@origin"]);
+    run_jj(&ws, &home, &["bolt", "release-meta", &good_pin_name]);
+    let push_good = run_jj_raw(&ws, &home, &["git", "push", "-b", &good_pin_name]);
+    assert!(push_good.status.success(), "push of a correct +b3- pin failed: {}", String::from_utf8_lossy(&push_good.stderr));
+    let up_refs = String::from_utf8_lossy(&run_git(&up, &home, &["for-each-ref"]).stdout).into_owned();
+    assert!(up_refs.contains(&good_pin_name), "correctly pinned ref must be published: {up_refs}");
 
     let _ = fs::remove_dir_all(&root);
 }

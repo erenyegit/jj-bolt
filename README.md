@@ -49,7 +49,7 @@ executable-path = "jj-bolt-git"
 bolt = ["util", "exec", "--", "jj-bolt"]
 
 [template-aliases]
-'bolt_badge(c)' = 'if(c.tags().any(|t| t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))'
+'bolt_badge(c)' = 'if(c.tags().any(|t| t.name().contains("+b3-") || t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+b3-") || b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+b3-") || b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))'
 
 [templates]
 log = 'bolt_badge(self) ++ builtin_log_compact(self)'
@@ -57,7 +57,7 @@ log = 'bolt_badge(self) ++ builtin_log_compact(self)'
 
 From then on, keep typing plain `jj`:
 
-1. **`jj git clone` / `jj git fetch`:** `jj-bolt-git` runs real `git fetch --porcelain`, verifies every updated remote bookmark and tag ref's BLAKE3 chain (enforcing `bolt.missing` and any `+blake3-<64-hex>` digest-bound refnames), and **atomically rolls back all updated staging refs** if any verification fails — aborting before `jj` imports a single tampered commit or writes a single file.
+1. **`jj git clone` / `jj git fetch`:** `jj-bolt-git` runs real `git fetch --porcelain`, verifies every updated remote bookmark and tag ref's BLAKE3 chain (enforcing `bolt.missing` and any `+b3-<52-crockford>` or legacy `+blake3-<64-hex>` digest-bound refnames), and **atomically rolls back all updated staging refs** if any verification fails — aborting before `jj` imports a single tampered commit or writes a single file.
 2. **`jj git push`:** `jj-bolt-git` finds unpushed local commits (never touching already-published remote history or `gpgsig`-signed commits), stamps them in topological order with `git-bolt`'s `bolt-links blake3-v3` header (preserving `change-id`), pushes the stamped commits, and records confirmed `(remote, ref)` leases so subsequent pushes work seamlessly even before your next `jj git fetch`.
 
 ## Everyday commands
@@ -69,8 +69,8 @@ jj-bolt enable [--user | --repo | --print | --config <path>] [--with-template]  
 jj-bolt disable [--user | --repo]                   # restore prior git.executable-path & clean managed config
 jj bolt fsck                                        # verify BLAKE3 chains across all refs in jj's Git store
 jj bolt log [-r <revset>]                           # verify invisible bolt-* headers & print short BLAKE3 IDs
-jj bolt id [<rev>] [--v3]                           # print verified canonical 64-hex BLAKE3 ID (default: @); --v3: blake3-v3:<64-hex>
-jj bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow]
+jj bolt id [<rev>]                                  # print the verified BLAKE3 ID, same as `git bolt id` (default: @)
+jj bolt check [<rev>] [--expect <52-crockford>] [--no-shallow]  # also b3:<52>, legacy <64-hex> / blake3:<64-hex>
 jj bolt coverage [--verbose]                        # summarize ref tips carrying BLAKE3 headers
 jj bolt policy --missing ignore|warn|error [--repo | --user]  # --local/--global also accepted
 jj bolt version
@@ -80,7 +80,7 @@ jj bolt forge-comment [<rev>] [--upsert]            # invisible `<!-- bolt:v1 ..
 jj bolt verify-forge-comment [<rev>] [--tree-only] [--text <md>]  # verify PR comment (use --tree-only for Squash & Merge!)
 jj bolt patch-headers [<rev>]                       # RFC 5322 `X-Bolt-*` email headers for format-patch / git am
 jj bolt verify-patch-headers [<rev>] [--tree-only]  # verify `X-Bolt-*` patch headers from stdin
-jj bolt tag-name <tag> [<rev>]                      # `<tag>+blake3-<64-hex>` digest-bound tag / SemVer metadata
+jj bolt tag-name <tag> [<rev>]                      # `<tag>+b3-<52-crockford>` digest-bound tag / SemVer metadata
 jj bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]  # json aliases intoto
 ```
 
@@ -92,12 +92,12 @@ Read these before relying on `jj-bolt`:
 
 - **Stamping happens on `jj git push`, not locally:** local unpushed commits in `jj` remain plain until pushed (avoiding overhead and stale headers while rewriting drafts).
 - **Commit OID changes on push (and amend-before-fetch workflow note):** because `bolt-*` headers are added on push, the pushed commit gets a new Git object ID (SHA-1 or SHA-256) while keeping the same `jj` `change-id`. Your next `jj git fetch` automatically evolves your local commit(s) to the pushed Git OID with zero divergence **when you haven't rewritten the commit in between**. If you amend a pushed commit *before* running `jj git fetch`, `jj` will see both your local rewrite and the remote stamped commit as divergent copies of the same change; to avoid that, either run `jj git fetch` before amending a pushed commit or run `jj git push` again first. (Back-to-back pushes and `jj git push --deleted` before fetching work transparently via local lease translation in `<git-dir>/jj-bolt-state`.)
-- **Two IDs, and only one survives the push:** `jj bolt id` prints the historical (H1) ID, which covers the `bolt-links` header that `jj git push` adds, so your unpushed local commit and the stamped copy on the remote have different H1 IDs. `jj bolt id --v3` prints the `blake3-v3` (H3) ID, which omits that header and is the same on both sides; compare across a push with `jj bolt check <rev> --expect blake3-v3:<64-hex>`. `forge-comment`, `patch-headers` and `tag-name` still carry H1 IDs: until `jj git fetch` brings the stamped copy into your workspace, a comment or patch headers made from your local commit fail a full check against the pushed copy (their `--tree-only` checks still pass), and `tag-name` gives the pushed copy a different name.
+- **One ID on both sides of the push, except in two formats:** `jj bolt id` prints git-bolt 5's ID, which omits the `bolt-links` header that `jj git push` adds, so your unpushed local commit and the stamped copy on the remote have the same ID; `jj bolt check <rev> --expect <id>` and `tag-name` work across the push. `forge-comment` and `patch-headers` still carry legacy H1 digests, which cover that header: until `jj git fetch` brings the stamped copy into your workspace, a comment or patch headers made from your local commit fail a full check against the pushed copy (their `--tree-only` checks still pass).
 - **Colocated plain `git fetch`:** in a colocated repo, `jj-bolt` intercepts `jj git fetch` / `jj git push`, not direct `git fetch` / `git pull` commands. If you also run plain `git` commands in a colocated repo, enable [`git-bolt`](https://github.com/servil-software-factory/git-bolt) (`git bolt enable --local`) alongside `jj-bolt`.
 - **Signed commits (`gpgsig` / `gpgsig-sha256`):** signed commits — and all of their unpushed ancestors in the same push batch — are left untouched so existing cryptographic signatures are never invalidated (if `git.sign-on-push = true` signs every commit, no `bolt-*` headers are attached).
 - **Shallow clones over plain history:** if a push reaches a `.git/shallow` boundary over unstamped (pre-bolt) history, `jj-bolt` cannot compute canonical parent digests without fabricating incompatible IDs; it warns and pushes unstamped under `ignore`/`warn`, and fails closed under `bolt.missing = error`.
 - **Default `bolt.missing = ignore`:** catches tampering against any commit that retains `bolt-*` headers (including historical commits anchored by later carrying commits), but an attacker controlling a mirror can strip headers from a branch tip unless you opt into `jj bolt policy --missing error` or digest-bound `+blake3-<64-hex>` ref names.
-- **Native SHA-256 Git repos:** `jj-bolt-git` verifies and stamps SHA-256 repositories with 64-hex Git OIDs; the canonical BLAKE3 identity remains 64-hex BLAKE3 in both formats. `jj git clone --object-hash sha256 <remote>` is required for the initial clone because `jj` must create a matching SHA-256 object store before invoking the Git shim.
+- **Native SHA-256 Git repos:** `jj-bolt-git` verifies and stamps SHA-256 repositories with 64-hex Git OIDs; the BLAKE3 ID printed by `jj bolt id` has the same 52-character form in both formats. `jj git clone --object-hash sha256 <remote>` is required for the initial clone because `jj` must create a matching SHA-256 object store before invoking the Git shim.
 - **Environment overrides:** `JJ_BOLT_REAL_GIT` overrides which underlying `git` binary the shim invokes; `JJ_BOLT_SKIP_HOOK=1` bypasses shim verification and stamping (for emergency recovery only).
 - **Client-side verification only (host-resolved SHA-1 pins are not covered):** checks run only where `jj-bolt` executes. GitHub and other Git hosts resolve pins server-side without running `jj-bolt` (so GitHub Actions `uses: org/repo/...@<sha>` pins are verified via [`git-bolt`](https://github.com/servil-software-factory/git-bolt)'s `.bolt/policy` + `.bolt/pins.lock`, not local hooks).
 - **Assurance & verification:** `#![forbid(unsafe_code)]`, Lean 4 proofs of the cross-boundary provenance parsers (`cd lean && lake build`, pinned in `lean/lean-toolchain` and checked against Rust via L3 differential conformance vectors in CI), planted-fault controls (`tools/controls.py`), and clean-`$HOME` end-user smoke tests — see [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md).

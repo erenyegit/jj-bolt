@@ -18,6 +18,6 @@ In scope (for both native Git SHA-1 and SHA-256 repositories):
 Out of scope:
 - Compromised local `git` or `jj` binaries on `PATH`, malicious local `.git/config` hooks, or callers explicitly setting `JJ_BOLT_SKIP_HOOK=1` (emergency bypass) / `JJ_BOLT_REAL_GIT`.
 - Direct plain `git fetch` / `git pull` commands run outside `jj` in a colocated repo (install `git-bolt` alongside `jj-bolt` to guard plain `git`).
-- Stripped headers on branch tips under default `bolt.missing = ignore` without `+blake3-` pins, or unstamped shallow pushes over plain history under `ignore`/`warn` (documented in `README.md`).
+- Stripped headers on branch tips under default `bolt.missing = ignore` without `+b3-` (or legacy `+blake3-`) pins, or unstamped shallow pushes over plain history under `ignore`/`warn` (documented in `README.md`).
 - Forge PR body editability by users with PR edit rights or a compromised forge (documented in `BOUNDARIES.md`).
 - Commitment scope and reliance boundaries are inherited from [`git-bolt` `SPEC.md §5`](https://github.com/servil-software-factory/git-bolt/blob/main/SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).

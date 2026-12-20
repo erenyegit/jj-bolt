@@ -76,7 +76,7 @@ On Nadia's team, **her 30-second Monday setup saves both her bacon and her Git-u
    Now that management wants strict enforcement, nobody has to rewrite history or abandon GitHub:
    - The team flips `bolt.missing = error` so headerless fetches fail closed.
    - CI turns on [`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml) to enforce invisible `<!-- bolt:v1 ... -->` provenance across PRs and Squash & Merge.
-   - Releases tag commits with `jj bolt tag-name v2.4.0` (`v2.4.0+blake3-<64-hex>`) and stamp containers, in-toto/SLSA attestations, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]` via `jj bolt release-meta`.
+   - Releases tag commits with `jj bolt tag-name v2.4.0` (`v2.4.0+b3-<52-crockford>`) and stamp containers, in-toto/SLSA attestations, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]` via `jj bolt release-meta`.
    - And because every commit already has a Git-hash-free BLAKE3 identity from day one (except unmigrated legacy submodule gitlinks; see [`git-bolt` DESIGN.md](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md#one-sha-1-free-blake3-identity-from-day-one)), those commit IDs are already waiting.
 
 ---

@@ -4,7 +4,7 @@
 //! OCI container annotations, in-toto/SLSA `DigestSet`s, Cargo
 //! `[package.metadata.bolt]`, and Python `pyproject.toml` `[tool.bolt]`.
 
-use git_bolt::canonical::{B3Digest, ContextKeys};
+use git_bolt::canonical::{B3Digest, ContextKeys, H3Digest};
 use git_bolt::chain::{
     CommitClassOid, DigestCache, GitlinkOidMap, compute_commit_digest_oid, compute_tree_digest_oid, parse_commit_oid, peel_to_commit_oid,
     verify_commit_chain_oid,
@@ -368,17 +368,18 @@ fn is_valid_git_tag_refname(tag: &str) -> bool {
     tag.split('/').all(|component| !component.starts_with('.') && !component.ends_with(".lock"))
 }
 
-/// Build a digest-bound tag name `<tag>+blake3-<64-hex>` that is a valid Git
-/// tag refname. If `tag` is a SemVer version/pre-release without build
-/// metadata, the result is also valid SemVer build metadata.
-pub fn format_bound_tag(tag: &str, p: &VerifiedProvenance) -> Result<String, String> {
+/// Build a digest-bound tag name `<tag>+b3-<52-crockford>` (git-bolt 5's format,
+/// binding the ID `jj-bolt id` prints) that is a valid Git tag refname. If `tag`
+/// is a SemVer version/pre-release without build metadata, the result is also
+/// valid SemVer build metadata.
+pub fn format_bound_tag(tag: &str, id: &H3Digest) -> Result<String, String> {
     if !is_valid_git_tag_refname(tag) {
         return Err(format!("invalid Git tag prefix {tag:?}"));
     }
     if tag.contains('+') {
         return Err(format!("tag prefix {tag:?} already contains '+' build metadata"));
     }
-    Ok(format!("{tag}+blake3-{}", to_hex(&p.commit_b3)))
+    Ok(format!("{tag}+b3-{}", id.to_crockford()))
 }
 
 /// Format cross-boundary release provenance snippets for OCI containers, in-toto/SLSA,
@@ -485,14 +486,16 @@ mod tests {
     #[test]
     fn bound_tag_and_release_meta_formats() {
         let p = sample_prov();
-        let tag = format_bound_tag("v1.2.3", &p).unwrap();
-        assert_eq!(tag, format!("v1.2.3+blake3-{}", "22".repeat(32)));
-        assert!(format_bound_tag("v1+blake3-aa", &p).is_err());
-        assert!(format_bound_tag("v1.0.0+meta", &p).is_err());
-        assert!(format_bound_tag("bad..name", &p).is_err());
-        assert!(format_bound_tag("bad~1", &p).is_err());
-        assert!(format_bound_tag("dir/.hidden", &p).is_err());
-        assert!(format_bound_tag("foo.lock", &p).is_err());
+        let id = H3Digest::from_hex(&"22".repeat(32)).unwrap();
+        let tag = format_bound_tag("v1.2.3", &id).unwrap();
+        assert_eq!(tag, format!("v1.2.3+b3-{}", id.to_crockford()));
+        assert_eq!(git_bolt::hex::extract_digest_pin_from_refname(&format!("refs/tags/{tag}")).unwrap(), Some(git_bolt::hex::CommitDigestPin::H3(id)));
+        assert!(format_bound_tag("v1+b3-aa", &id).is_err());
+        assert!(format_bound_tag("v1.0.0+meta", &id).is_err());
+        assert!(format_bound_tag("bad..name", &id).is_err());
+        assert!(format_bound_tag("bad~1", &id).is_err());
+        assert!(format_bound_tag("dir/.hidden", &id).is_err());
+        assert!(format_bound_tag("foo.lock", &id).is_err());
         for fmt in ["all", "oci", "intoto", "cargo", "pyproject", "json"] {
             let s = format_release_meta(&p, fmt).unwrap();
             assert!(s.contains(&"22".repeat(32)));

@@ -10,9 +10,10 @@ use crate::boundaries::{
 };
 use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
 use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
+use git_bolt::chain::verify_commit_v3_oid;
 use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit_oid, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo};
-use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hex::{CommitDigestPin, agree, decode_lower_hex, extract_digest_pin_from_refname, to_hex};
 use git_bolt::hooks::{format_inspection_human, inspect_revision_links, read_bounded_stdin, set_missing_policy};
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -20,9 +21,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Recommended 3-line `jj` `template-aliases` snippet highlighting `+blake3-`
-/// pinned refs and `Bolt-*` trailers natively in `jj log`, `jjui`, and `lazyjj`.
-pub const BOLT_BADGE_ALIAS: &str = r#"if(c.tags().any(|t| t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))"#;
+/// Recommended 3-line `jj` `template-aliases` snippet highlighting `+b3-` (and
+/// legacy `+blake3-`) pinned refs and `Bolt-*` trailers natively in `jj log`, `jjui`, and `lazyjj`.
+pub const BOLT_BADGE_ALIAS: &str = r#"if(c.tags().any(|t| t.name().contains("+b3-") || t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+b3-") || b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+b3-") || b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))"#;
 pub const BOLT_LOG_TEMPLATE: &str = r#"bolt_badge(self) ++ builtin_log_compact(self)"#;
 
 const USAGE: &str = "\
@@ -33,9 +34,9 @@ Core commands:
                                                       configure jj to use jj-bolt-git (default: --user)
   jj-bolt disable [--user | --repo]                   remove jj-bolt config from jj (default: --user)
   jj-bolt fsck                                        verify BLAKE3 chains across all refs in jj's Git store
-  jj-bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow]  verify a jj revset / Git rev
-  jj-bolt id [<rev>] [--v3]                           print verified canonical 64-hex BLAKE3 ID (default: @);
-                                                      --v3 prints the labeled blake3-v3 ID instead
+  jj-bolt check [<rev>] [--expect <52-crockford>] [--no-shallow]  verify a jj revset / Git rev
+                                                      (--expect also takes b3:<52>, legacy <64-hex> / blake3:<64-hex>)
+  jj-bolt id [<rev>]                                  print the verified BLAKE3 ID, same as `git bolt id` (default: @)
   jj-bolt log [-r <revset>]                           verify & show bolt-* status + BLAKE3 IDs beside jj log
   jj-bolt coverage [--verbose]                        report ref tips carrying BLAKE3 headers
   jj-bolt policy --missing ignore|warn|error [--local | --global]  set bolt.missing policy (default: --local)
@@ -46,7 +47,7 @@ Cross-boundary smuggling commands:
   jj-bolt verify-forge-comment [<rev>] [--tree-only] [--text <md>]  verify PR comment from stdin (or --text)
   jj-bolt patch-headers [<rev>]                       print RFC 5322 `X-Bolt-*` headers for email patches
   jj-bolt verify-patch-headers [<rev>] [--tree-only]  verify RFC 5322 `X-Bolt-*` patch headers from stdin
-  jj-bolt tag-name <tag> [<rev>]                      print digest-bound `<tag>+blake3-<64-hex>`
+  jj-bolt tag-name <tag> [<rev>]                      print digest-bound `<tag>+b3-<52-crockford>`
   jj-bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]  print container/attestation/package metadata
 ";
 
@@ -58,7 +59,7 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     }
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("jj-bolt {VERSION} (pre-1.0 experimental; wire-compatible with git-bolt 1.x / git-bolt-blake3-v1)");
+            println!("jj-bolt {VERSION} (pre-1.0 experimental; wire-compatible with git-bolt 5.x / git-bolt-blake3-v3)");
             Ok(0)
         }
         "enable" => cmd_enable(&args[1..]),
@@ -436,7 +437,7 @@ fn cmd_disable(args: &[String]) -> Result<i32, String> {
 
 /// True for local `jj` / Git operational refs (`refs/jj/keep/*`, non-bare `refs/heads/*`,
 /// `refs/stash`, `refs/notes/*`) that are plain by design under `jj` and exempt from
-/// `bolt.missing = error` while STILL verified fail-closed for tampering and `+blake3-` pins (M8).
+/// `bolt.missing = error` while STILL verified fail-closed for tampering and `+b3-` / `+blake3-` pins (M8).
 fn is_local_jj_ref(is_bare: bool, refname: &str) -> bool {
     refname.starts_with("refs/jj/keep/")
         || (!is_bare && (refname == "HEAD" || refname == "refs/stash" || refname.starts_with("refs/heads/") || refname.starts_with("refs/notes/")))
@@ -457,7 +458,7 @@ fn walk_verified_refs(
             continue;
         }
         if enforce_pins {
-            let pin = extract_blake3_pin_from_refname(refname)?;
+            let pin = extract_digest_pin_from_refname(refname)?;
             if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, MissingPolicy::Ignore, &mut session).map_err(|e| e.to_string())? {
                 visit(refname, carries, pin.is_some())?;
             }
@@ -481,10 +482,27 @@ fn load_verified_provenance(rev: &str) -> Result<crate::boundaries::VerifiedProv
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let p = verify_provenance(&mut repo, &resolved)?;
-    if let Some(expected) = pin
-        && p.commit_b3 != expected
-    {
-        return Err(format!("BLAKE3 refname pin mismatch for {}: expected {}, got {}", sanitize_for_tty(rev), to_hex(&expected), to_hex(&p.commit_b3)));
+    match pin {
+        Some(CommitDigestPin::LegacyH1(expected)) if p.commit_b3 != expected => {
+            return Err(format!(
+                "BLAKE3 refname pin mismatch for {}: expected blake3:{}, got blake3:{}",
+                sanitize_for_tty(rev),
+                to_hex(&expected),
+                to_hex(&p.commit_b3)
+            ));
+        }
+        Some(CommitDigestPin::H3(expected)) => {
+            let actual = verify_commit_v3_oid(&mut repo, &ContextKeys::new(), &p.commit_oid).map_err(|e| e.message)?;
+            if actual != expected {
+                return Err(format!(
+                    "BLAKE3 refname pin mismatch for {}: expected b3:{}, got b3:{}",
+                    sanitize_for_tty(rev),
+                    expected.to_crockford(),
+                    actual.to_crockford()
+                ));
+            }
+        }
+        _ => {}
     }
     Ok(p)
 }
@@ -526,91 +544,100 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_id(args: &[String]) -> Result<i32, String> {
-    const USAGE: &str = "usage: jj-bolt id [<rev>] [--v3]";
+    const USAGE: &str = "usage: jj-bolt id [<rev>]";
     let mut rev: Option<String> = None;
-    let mut v3 = false;
     for a in args {
         match a.as_str() {
-            "--v3" => v3 = true,
             other if other.starts_with('-') => return Err(format!("unknown option for id: {other}")),
             other => set_optional_rev(&mut rev, other, USAGE)?,
         }
     }
-    let rev = rev.as_deref().unwrap_or("@");
-    if v3 {
-        println!("blake3-v3:{}", load_verified_v3_id(rev)?.to_hex());
-        return Ok(0);
-    }
-    let p = load_verified_provenance(rev)?;
-    println!("{}", to_hex(&p.commit_b3));
+    println!("{}", load_verified_id(rev.as_deref().unwrap_or("@"))?.to_crockford());
     Ok(0)
 }
 
-/// The labeled `blake3-v3` (H3) commit ID of `rev`, as `git bolt id --v3` prints it.
+/// Verified canonical (stamp-invariant `git-bolt-blake3-v3`) commit ID, the same
+/// value `git bolt id` prints, enforcing an optional `+b3-` or legacy `+blake3-`
+/// pin carried in the revision argument.
 ///
 /// H3 omits the `bolt-links` header that `jj-bolt-git` adds on push, so a local
-/// unstamped commit and the stamped commit the remote receives share one H3 ID,
-/// while their historical H1 IDs differ. A `+blake3-` pin in the name stays an H1
-/// obligation and is still enforced.
-fn load_verified_v3_id(rev: &str) -> Result<H3Digest, String> {
+/// unstamped commit and the stamped commit the remote receives share one ID,
+/// while their legacy H1 digests differ.
+fn load_verified_id(rev: &str) -> Result<H3Digest, String> {
     let pin = extract_pin_from_jj_rev_arg(rev)?;
     let resolved = Jj::resolve_rev(rev)?;
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    let (report, links) = inspect_revision_links(&mut repo, &resolved, pin.as_ref(), None, false, false).map_err(|e| e.to_string())?;
+    let exp_h1 = pin.and_then(CommitDigestPin::as_legacy_h1);
+    let exp_h3 = pin.and_then(CommitDigestPin::as_h3);
+    let (report, links) = inspect_revision_links(&mut repo, &resolved, exp_h1.as_ref(), exp_h3.as_ref(), false, false).map_err(|e| e.to_string())?;
     if let Some(msg) = report.status.failure_message() {
         return Err(msg.to_owned());
     }
-    links.and_then(|l| l.digest).ok_or_else(|| "v3 measurement unavailable: incomplete or ambiguous history".to_owned())
+    links.and_then(|l| l.digest).ok_or_else(|| "BLAKE3 commit ID unavailable: incomplete or ambiguous history".to_owned())
 }
 
-/// Extract an optional `+blake3-<64-hex>` pin from a `jj` bookmark/tag name
-/// (stripping trailing `@<remote>` if present, M7).
-fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<[u8; 32]>, String> {
-    // Strip a trailing JJ `@remote` suffix (e.g., `main+blake3-<64-hex>@origin`),
-    // without truncating names that contain `@` before `+blake3-` (e.g., `topic@x+blake3-<64-hex>`).
+/// Extract an optional `+b3-<52-crockford>` (or legacy `+blake3-<64-hex>`) pin
+/// from a `jj` bookmark/tag name (stripping trailing `@<remote>` if present, M7).
+fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<CommitDigestPin>, String> {
+    // Strip a trailing JJ `@remote` suffix (e.g., `main+b3-<52-crockford>@origin`),
+    // without truncating names that contain `@` before the pin (e.g., `topic@x+b3-<52-crockford>`).
     let candidate = match rev.rsplit_once('@') {
-        Some((lhs, rhs)) if !rhs.is_empty() && !rhs.contains("+blake3-") => lhs,
+        Some((lhs, rhs)) if !rhs.is_empty() && !rhs.contains("+b3-") && !rhs.contains("+blake3-") => lhs,
         _ => rev,
     };
-    extract_blake3_pin_from_refname(candidate)
+    extract_digest_pin_from_refname(candidate)
 }
 
 fn cmd_check(args: &[String]) -> Result<i32, String> {
     let mut rev: Option<String> = None;
-    let mut expected: Option<[u8; 32]> = None;
-    let mut expected_v3: Option<H3Digest> = None;
+    let mut expected_h1: Option<[u8; 32]> = None;
+    let mut expected_h3: Option<H3Digest> = None;
     let mut no_shallow = false;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--expect" => {
                 i += 1;
-                let h = args.get(i).ok_or("--expect requires 64-hex BLAKE3 digest")?;
-                if let Some(hex) = h.strip_prefix("blake3-v3:") {
-                    let dig = H3Digest::from_hex(hex)?;
-                    expected_v3 = agree(expected_v3, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", a.to_hex(), b.to_hex()))?;
+                let raw = args.get(i).ok_or("--expect requires a 52-char lowercase Crockford Base32 (or read-only legacy 64-hex) BLAKE3 digest")?;
+                // Same grammar as `git bolt check --expect` in git-bolt 5.
+                let legacy_hex = raw.strip_prefix("blake3:").or(if raw.len() == 64 { Some(raw.as_str()) } else { None });
+                if let Some(hex) = legacy_hex {
+                    let dig = decode_lower_hex::<32>(hex)?;
+                    expected_h1 =
+                        agree(expected_h1, Some(dig), |a, b| format!("conflicting legacy --expect digests: blake3:{} vs blake3:{}", to_hex(a), to_hex(b)))?;
                 } else {
-                    let dig = decode_lower_hex::<32>(h)?;
-                    expected = agree(expected, Some(dig), |a, b| format!("conflicting --expect digests: {} vs {}", to_hex(a), to_hex(b)))?;
+                    let dig = H3Digest::from_crockford(raw.strip_prefix("b3:").unwrap_or(raw))?;
+                    expected_h3 =
+                        agree(expected_h3, Some(dig), |a, b| format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford()))?;
                 }
             }
             "--no-shallow" => no_shallow = true,
             other if other.starts_with('-') => return Err(format!("unknown option for check: {other}")),
-            other => set_optional_rev(&mut rev, other, "usage: jj-bolt check [<rev>] [--expect <64-hex|blake3-v3:64-hex>] [--no-shallow]")?,
+            other => set_optional_rev(&mut rev, other, "usage: jj-bolt check [<rev>] [--expect <52-crockford>] [--no-shallow]")?,
         }
         i += 1;
     }
     let rev_s = rev.as_deref().unwrap_or("@");
-    // M7: extract `+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into a raw OID.
-    let pin_from_arg = extract_pin_from_jj_rev_arg(rev_s)?;
-    let merged_expected =
-        agree(pin_from_arg, expected, |a, b| format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b)))?;
+    // M7: extract a `+b3-`/`+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into a raw OID.
+    match extract_pin_from_jj_rev_arg(rev_s)? {
+        Some(CommitDigestPin::H3(pin)) => {
+            expected_h3 = agree(Some(pin), expected_h3, |a, b| {
+                format!("conflicting BLAKE3 expectations: refname pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())
+            })?;
+        }
+        Some(CommitDigestPin::LegacyH1(pin)) => {
+            expected_h1 = agree(Some(pin), expected_h1, |a, b| {
+                format!("conflicting BLAKE3 expectations: refname pins blake3:{}, --expect requests blake3:{}", to_hex(a), to_hex(b))
+            })?;
+        }
+        None => {}
+    }
     let resolved = Jj::resolve_rev(rev_s)?;
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let (report, links) =
-        inspect_revision_links(&mut repo, &resolved, merged_expected.as_ref(), expected_v3.as_ref(), no_shallow, false).map_err(|e| e.to_string())?;
+        inspect_revision_links(&mut repo, &resolved, expected_h1.as_ref(), expected_h3.as_ref(), no_shallow, false).map_err(|e| e.to_string())?;
     if let Some(msg) = report.status.failure_message() {
         return Err(msg.to_owned());
     }
@@ -657,7 +684,7 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
         };
         let (badge, b3_short) = match verify_commit_chain_in_session_oid(&mut repo, &ctx, &oid, None, true, &mut session) {
             Ok(rep) => {
-                let b3 = rep.digest.map(|d| to_hex(&d)[..12].to_owned()).unwrap_or_else(|| "????????????".into());
+                let b3 = session.links(&oid).and_then(|l| l.digest).map(|d| d.to_crockford()[..12].to_owned()).unwrap_or_else(|| "????????????".into());
                 (if rep.tip_carries_lines() { "bolt" } else { "plain" }, b3)
             }
             Err(e) => {
@@ -852,8 +879,8 @@ fn cmd_tag_name(args: &[String]) -> Result<i32, String> {
     if args.is_empty() || args.len() > 2 {
         return Err("usage: jj-bolt tag-name <tag> [<rev>]".into());
     }
-    let prov = load_verified_provenance(args.get(1).map(String::as_str).unwrap_or("@"))?;
-    println!("{}", format_bound_tag(&args[0], &prov)?);
+    let id = load_verified_id(args.get(1).map(String::as_str).unwrap_or("@"))?;
+    println!("{}", format_bound_tag(&args[0], &id)?);
     Ok(0)
 }
 
@@ -884,10 +911,16 @@ mod tests {
     #[test]
     fn extract_pin_handles_remote_suffix_and_at_in_bookmark_name() {
         let hex = "ab".repeat(32);
-        let expected = [0xabu8; 32];
-        assert_eq!(extract_pin_from_jj_rev_arg(&format!("main+blake3-{hex}@origin")).unwrap(), Some(expected));
-        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}")).unwrap(), Some(expected));
-        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}@origin")).unwrap(), Some(expected));
+        let legacy = Some(CommitDigestPin::LegacyH1([0xabu8; 32]));
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("main+blake3-{hex}@origin")).unwrap(), legacy);
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}")).unwrap(), legacy);
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}@origin")).unwrap(), legacy);
+        let h3 = H3Digest::from_hex(&hex).unwrap();
+        let b3 = h3.to_crockford();
+        let current = Some(CommitDigestPin::H3(h3));
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("main+b3-{b3}@origin")).unwrap(), current);
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+b3-{b3}")).unwrap(), current);
+        assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+b3-{b3}@origin")).unwrap(), current);
         assert_eq!(extract_pin_from_jj_rev_arg("main@origin").unwrap(), None);
     }
 

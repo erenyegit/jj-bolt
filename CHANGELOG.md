@@ -4,8 +4,11 @@ All notable changes to `jj-bolt` are documented in this file.
 
 ## Unreleased
 
-- Built on `git-bolt = "=4.0.0"`. Pushed commits now carry `git-bolt`'s `bolt-links blake3-v3` header instead of `bolt-tree` / `bolt-parent`.
-- `jj-bolt id --v3` prints the labeled `blake3-v3` (H3) ID and `jj-bolt check --expect blake3-v3:<64-hex>` verifies it, as in `git bolt id --v3` / `git bolt check`. H3 is the ID a local unpushed commit shares with its stamped copy on the remote (#30). `forge-comment`, `patch-headers` and `tag-name` still use H1.
+- Built on `git-bolt = "=5.0.0"`. Pushed commits now carry `git-bolt`'s `bolt-links blake3-v3` header instead of `bolt-tree` / `bolt-parent`.
+- `jj-bolt id` prints the same ID as `git bolt id` in git-bolt 5: the stamp-invariant `git-bolt-blake3-v3` (H3) digest as 52 lowercase Crockford Base32 characters. A local unpushed commit and its stamped copy on the remote have the same ID (#30). `--v3` is removed, as in git-bolt 5.
+- `jj-bolt check --expect` takes the same forms as `git bolt check --expect`: `<52-crockford>` or `b3:<52-crockford>`, and read-only legacy H1 `<64-hex>` or `blake3:<64-hex>`. `blake3-v3:<64-hex>` is no longer accepted.
+- `tag-name` prints `<tag>+b3-<52-crockford>`, git-bolt 5's digest-bound tag format, so a tag name made before the push also matches the pushed copy. `+b3-` refname pins are enforced on fetch, push, `check`, `id`, `fsck` and `release-meta`; legacy `+blake3-<64-hex>` pins are still enforced. `jj-bolt log` shows the first 12 characters of the ID.
+- `forge-comment`, `patch-headers` and `release-meta` keep their formats and still carry legacy H1 digests.
 
 ## 0.1.0 — 2026-12-13 (Initial Pre-1.0 Release)
 

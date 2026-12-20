@@ -22,7 +22,7 @@ use crate::state::{BoltState, BoltStateLock};
 use git_bolt::canonical::{ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
 use git_bolt::chain::{ChainErrorKind, CommitClassOid, VerifySession, add_blake3_headers_to_commit, parse_commit_oid, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git_with, scrubbed_git_cmd};
-use git_bolt::hex::extract_blake3_pin_from_refname;
+use git_bolt::hex::{CommitDigestPin, extract_digest_pin_from_refname};
 pub use git_bolt::hooks::{MissingPolicy, load_missing_policy};
 pub(crate) use git_bolt::hooks::{enforce_missing_policy, verify_single_ref};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -427,7 +427,7 @@ fn verify_fetched_ref(
     session: &mut VerifySession,
 ) -> Result<(), String> {
     let dst_ref = u.dst_ref_str()?;
-    let pin = extract_blake3_pin_from_refname(dst_ref)?;
+    let pin = extract_digest_pin_from_refname(dst_ref)?;
     let Some(carries) = verify_single_ref(repo, ctx, dst_ref, &u.new_oid, MissingPolicy::Ignore, session).map_err(|e| e.to_string())? else {
         return Ok(());
     };
@@ -599,11 +599,13 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &Gi
 /// Final pre-publish check for a pushed tip. Already-carrying commits that did
 /// not need rewriting must still be verified: their headers may be forged or
 /// stale even though they are syntactically parseable. Any destination refname
-/// carrying a `+blake3-<64-hex>` pin is also verified fail-closed before upload.
+/// carrying a `+b3-<52-crockford>` (or legacy `+blake3-<64-hex>`) pin is also
+/// verified fail-closed before upload.
 /// Plain and unsupported (non-BLAKE3 companion algorithm) unpinned commits
 /// remain governed by `bolt.missing`.
 fn verify_final_tip_before_push(repo: &mut GitRepo, ctx: &ContextKeys, session: &mut VerifySession, tip: &GitOid, dst_ref: &str) -> Result<(), String> {
-    let pin = extract_blake3_pin_from_refname(dst_ref)?;
+    let pin = extract_digest_pin_from_refname(dst_ref)?;
+    let exp_h1 = pin.and_then(CommitDigestPin::as_legacy_h1);
     let (kind, raw) = repo.read_object_oid(tip).map_err(|e| e.message)?;
     if kind != ObjKind::Commit {
         if pin.is_some() {
@@ -615,17 +617,34 @@ fn verify_final_tip_before_push(repo: &mut GitRepo, ctx: &ContextKeys, session: 
         parse_commit_oid(raw, repo.object_format).map_err(|e| format!("ref {} failed pre-push BLAKE3 self-check: {}", sanitize_for_tty(dst_ref), e.message))?;
     match parsed.class {
         CommitClassOid::Carrying { .. } => {
-            verify_commit_chain_in_session_oid(repo, ctx, tip, pin.as_ref(), false, session)
+            verify_commit_chain_in_session_oid(repo, ctx, tip, exp_h1.as_ref(), pin.is_some(), session)
                 .map_err(|e| format!("ref {} failed pre-push BLAKE3 self-check: {}", sanitize_for_tty(dst_ref), e.message))?;
         }
         CommitClassOid::Stale => {
             return Err(format!("ref {} still has stale BLAKE3 headers after stamping", sanitize_for_tty(dst_ref)));
         }
         CommitClassOid::Plain | CommitClassOid::Unsupported => {
-            if let Some(expected) = pin.as_ref() {
-                verify_commit_chain_in_session_oid(repo, ctx, tip, Some(expected), false, session)
+            if pin.is_some() {
+                verify_commit_chain_in_session_oid(repo, ctx, tip, exp_h1.as_ref(), true, session)
                     .map_err(|e| format!("ref {} failed pre-push BLAKE3 pin check: {}", sanitize_for_tty(dst_ref), e.message))?;
             }
+        }
+    }
+    if let Some(CommitDigestPin::H3(expected)) = pin {
+        let actual = session.links(tip).and_then(|l| l.digest).ok_or_else(|| {
+            format!(
+                "ref {} failed pre-push BLAKE3 pin check: cannot measure b3:{} (shallow or ambiguous history)",
+                sanitize_for_tty(dst_ref),
+                expected.to_crockford()
+            )
+        })?;
+        if actual != expected {
+            return Err(format!(
+                "ref {} failed pre-push BLAKE3 pin check: digest mismatch: pinned b3:{}, computed b3:{}",
+                sanitize_for_tty(dst_ref),
+                expected.to_crockford(),
+                actual.to_crockford()
+            ));
         }
     }
     Ok(())

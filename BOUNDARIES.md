@@ -14,13 +14,13 @@ Install automatically with `jj-bolt enable --with-template`, or add to `~/.confi
 
 ```toml
 [template-aliases]
-'bolt_badge(c)' = 'if(c.tags().any(|t| t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))'
+'bolt_badge(c)' = 'if(c.tags().any(|t| t.name().contains("+b3-") || t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+b3-") || b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+b3-") || b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))'
 
 [templates]
 log = 'bolt_badge(self) ++ builtin_log_compact(self)'
 ```
 
-This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj` log templates, highlighting `+blake3-`-pinned bookmarks/tags and `Bolt-*` trailers with zero warnings. Note that the template badge is a visual name/trailer cue only (it does not verify the digest itself — use `jj bolt log` or `jj bolt check` to verify).
+This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj` log templates, highlighting `+b3-`-pinned (and legacy `+blake3-`-pinned) bookmarks/tags and `Bolt-*` trailers with zero warnings. Note that the template badge is a visual name/trailer cue only (it does not verify the digest itself — use `jj bolt log` or `jj bolt check` to verify).
 
 ### Honest limit & `jj bolt log`
 
@@ -94,9 +94,9 @@ Headers are emitted folded below 78 columns per RFC 5322 (unfolded single-line h
 
 ## 4. Releases, packages, attestations, & containers
 
-### Digest-bound release tags (`<tag>+blake3-<64-hex>`)
+### Digest-bound release tags (`<tag>+b3-<52-crockford>`)
 
-Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `check`, and `fsck` (and on plain `git fetch` when `git-bolt` is also enabled), regardless of `bolt.missing`:
+Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `check`, and `fsck` (and on plain `git fetch` when `git-bolt` is also enabled), regardless of `bolt.missing`. The digest is the ID `jj bolt id` and `git bolt id` print, so a name made before the push also matches the pushed copy. Legacy `<tag>+blake3-<64-hex>` names are still verified:
 
 ```sh
 TAG=$(jj bolt tag-name v1.0.0 main)

@@ -11,7 +11,7 @@ end-user workflows:
      a `bolt-links blake3-v3` header (verified on bare remote + `check`/`id`/`fsck`/`log`)
   3. Second clean clone + `coverage --verbose` (exact N/N carrying, N >= 1) +
      incremental commit/push + `jj git fetch` verification against the
-     pushing workspace's `id --v3`
+     pushing workspace's `id`
   4. Fail-closed tamper rejection on `jj git fetch` (corrupted `bolt-links`
      header rejected with explicit `bolt-links` mismatch diagnostic, Git
      tracking ref AND Jujutsu `main@origin` bookmark both rolled back)
@@ -35,8 +35,8 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-V3_ID_RE = re.compile(r"^blake3-v3:[0-9a-f]{64}$")
+# `jj-bolt id` prints the git-bolt 5 ID: 52 lowercase Crockford Base32 chars.
+B3_ID_RE = re.compile(r"^[0-9a-hjkmnp-tv-z]{52}$")
 COVERAGE_RE = re.compile(r"(\d+)/(\d+)\s+ref tips carry BLAKE3 headers", re.IGNORECASE)
 SAFE_ENV_KEYS = ("LANG", "LC_ALL", "TZ", "TERM", "USER", "LOGNAME")
 
@@ -178,7 +178,7 @@ def run_smoke(bin_src_dir: Path) -> None:
         _check("bolt-links blake3-v3 sha1 t=" in raw_commit, f"pushed commit missing bolt-links header:\n{raw_commit}")
 
         b3_id = _run(["jj-bolt", "id", "main"], cwd=ws1, env=env).stdout.decode().strip()
-        _check(HEX64_RE.match(b3_id) is not None, f"invalid BLAKE3 id: {b3_id!r}")
+        _check(B3_ID_RE.match(b3_id) is not None, f"invalid BLAKE3 id: {b3_id!r}")
         _run(["jj-bolt", "check", "main", "--expect", b3_id], cwd=ws1, env=env)
         _run(["jj-bolt", "fsck"], cwd=ws1, env=env)
         _run(["jj-bolt", "log", "-r", "main"], cwd=ws1, env=env)
@@ -199,15 +199,14 @@ def run_smoke(bin_src_dir: Path) -> None:
         _run(["jj", "bookmark", "set", "main", "-r", "@-"], cwd=ws1, env=env)
         _run(["jj", "git", "push", "--bookmark", "main"], cwd=ws1, env=env)
         b3_id2 = _run(["jj-bolt", "id", "main"], cwd=ws1, env=env).stdout.decode().strip()
-        _check(HEX64_RE.match(b3_id2) is not None and b3_id2 != b3_id, f"unexpected second BLAKE3 id: {b3_id2!r}")
+        _check(B3_ID_RE.match(b3_id2) is not None and b3_id2 != b3_id, f"unexpected second BLAKE3 id: {b3_id2!r}")
 
         # ws1 keeps its commit unstamped; the remote holds the copy jj-bolt-git stamped on push.
-        # The v3 (H3) ID omits the pushed bolt-links header, so it is the ID both sides share.
-        v3_id2 = _run(["jj-bolt", "id", "--v3", "main"], cwd=ws1, env=env).stdout.decode().strip()
-        _check(V3_ID_RE.match(v3_id2) is not None, f"invalid blake3-v3 id: {v3_id2!r}")
-
+        # The ID omits the pushed bolt-links header, so it is the ID both sides share.
         _run(["jj", "git", "fetch"], cwd=ws2, env=env)
-        _run(["jj-bolt", "check", "main@origin", "--expect", v3_id2], cwd=ws2, env=env)
+        remote_id2 = _run(["jj-bolt", "id", "main@origin"], cwd=ws2, env=env).stdout.decode().strip()
+        _check(remote_id2 == b3_id2, f"ID differs across the push: local {b3_id2!r}, remote {remote_id2!r}")
+        _run(["jj-bolt", "check", "main@origin", "--expect", b3_id2], cwd=ws2, env=env)
         _run(["jj-bolt", "fsck"], cwd=ws2, env=env)
         print("[ok] 3. second workspace jj git fetch verifies carrying chain & coverage")
 
@@ -251,11 +250,16 @@ def run_smoke(bin_src_dir: Path) -> None:
         # 5. Cross-boundary smuggling commands (pass + tamper fail).
         comment = _run(["jj-bolt", "forge-comment", "main"], cwd=ws1, env=env).stdout
         _run(["jj-bolt", "verify-forge-comment", "main"], cwd=ws1, env=env, stdin_bytes=comment)
-        bad_comment = comment.replace(b3_id2.encode(), b"0" * 64 if b3_id2 != "0" * 64 else b"f" * 64)
+        # forge-comment and patch-headers still carry the legacy 64-hex commit digest.
+        h1_match = re.search(rb"commit=([0-9a-f]{64})", comment)
+        _check(h1_match is not None, f"forge-comment has no commit= digest:\n{comment!r}")
+        h1_2 = h1_match.group(1)
+        bad_h1 = b"0" * 64 if h1_2 != b"0" * 64 else b"f" * 64
+        bad_comment = comment.replace(h1_2, bad_h1)
         _run(["jj-bolt", "verify-forge-comment", "main"], cwd=ws1, env=env, stdin_bytes=bad_comment, expect_rc=1)
 
         tag_out = _run(["jj-bolt", "tag-name", "v1.0.0", "main"], cwd=ws1, env=env).stdout.decode().strip()
-        _check(tag_out == f"v1.0.0+blake3-{b3_id2}", f"unexpected tag-name: {tag_out!r}")
+        _check(tag_out == f"v1.0.0+b3-{b3_id2}", f"unexpected tag-name: {tag_out!r}")
 
         # Verify `--with-template` actually renders `[bolt]` via the default `jj log` template.
         _run(["jj", "bookmark", "create", tag_out, "-r", "main"], cwd=ws1, env=env)
@@ -264,7 +268,8 @@ def run_smoke(bin_src_dir: Path) -> None:
 
         patch_hdrs = _run(["jj-bolt", "patch-headers", "main"], cwd=ws1, env=env).stdout
         _run(["jj-bolt", "verify-patch-headers", "main"], cwd=ws1, env=env, stdin_bytes=patch_hdrs)
-        bad_hdrs = patch_hdrs.replace(b3_id2.encode(), b"0" * 64 if b3_id2 != "0" * 64 else b"f" * 64)
+        _check(h1_2 in patch_hdrs, f"patch-headers lack the forge-comment commit digest:\n{patch_hdrs!r}")
+        bad_hdrs = patch_hdrs.replace(h1_2, bad_h1)
         _run(["jj-bolt", "verify-patch-headers", "main"], cwd=ws1, env=env, stdin_bytes=bad_hdrs, expect_rc=1)
         print("[ok] 5. forge-comment, tag-name, [bolt] template badge, and patch-headers")
 
@@ -297,7 +302,7 @@ def run_smoke(bin_src_dir: Path) -> None:
         _check(" p=" in raw256, f"missing parent claim in SHA-256 bolt-links header:\n{raw256}")
         _check("change-id " in raw256, f"jj change-id was not preserved in SHA-256 commit:\n{raw256}")
         b3_256 = _run(["jj-bolt", "id", "main"], cwd=ws256, env=env).stdout.decode().strip()
-        _check(HEX64_RE.match(b3_256) is not None, f"invalid SHA-256-repo BLAKE3 id: {b3_256!r}")
+        _check(B3_ID_RE.match(b3_256) is not None, f"invalid SHA-256-repo BLAKE3 id: {b3_256!r}")
         _run(["jj-bolt", "check", "main", "--expect", b3_256, "--no-shallow"], cwd=ws256, env=env)
         _run(["jj-bolt", "fsck"], cwd=ws256, env=env)
         meta256 = _run(["jj-bolt", "release-meta", "main", "--format", "cargo"], cwd=ws256, env=env).stdout.decode()
