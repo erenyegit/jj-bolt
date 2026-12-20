@@ -250,12 +250,14 @@ def run_smoke(bin_src_dir: Path) -> None:
         # 5. Cross-boundary smuggling commands (pass + tamper fail).
         comment = _run(["jj-bolt", "forge-comment", "main"], cwd=ws1, env=env).stdout
         _run(["jj-bolt", "verify-forge-comment", "main"], cwd=ws1, env=env, stdin_bytes=comment)
-        # forge-comment and patch-headers still carry the legacy 64-hex commit digest.
-        h1_match = re.search(rb"commit=([0-9a-f]{64})", comment)
-        _check(h1_match is not None, f"forge-comment has no commit= digest:\n{comment!r}")
-        h1_2 = h1_match.group(1)
-        bad_h1 = b"0" * 64 if h1_2 != b"0" * 64 else b"f" * 64
-        bad_comment = comment.replace(h1_2, bad_h1)
+        # forge-comment and patch-headers carry the same H3 commit ID `jj-bolt id` prints.
+        b3_match = re.search(rb"<!-- bolt:v2 commit=b3:([0-9a-hjkmnp-tv-z]{52}) ", comment)
+        _check(b3_match is not None, f"forge-comment has no bolt:v2 commit= digest:\n{comment!r}")
+        b3_commit = b3_match.group(1)
+        _check(b3_commit.decode() == b3_id2, f"forge-comment commit {b3_commit!r} is not the jj-bolt id {b3_id2!r}")
+        # Flip the first character: still canonical Crockford, different digest.
+        bad_b3 = (b"1" if b3_commit[:1] == b"0" else b"0") + b3_commit[1:]
+        bad_comment = comment.replace(b3_commit, bad_b3)
         _run(["jj-bolt", "verify-forge-comment", "main"], cwd=ws1, env=env, stdin_bytes=bad_comment, expect_rc=1)
 
         tag_out = _run(["jj-bolt", "tag-name", "v1.0.0", "main"], cwd=ws1, env=env).stdout.decode().strip()
@@ -268,8 +270,8 @@ def run_smoke(bin_src_dir: Path) -> None:
 
         patch_hdrs = _run(["jj-bolt", "patch-headers", "main"], cwd=ws1, env=env).stdout
         _run(["jj-bolt", "verify-patch-headers", "main"], cwd=ws1, env=env, stdin_bytes=patch_hdrs)
-        _check(h1_2 in patch_hdrs, f"patch-headers lack the forge-comment commit digest:\n{patch_hdrs!r}")
-        bad_hdrs = patch_hdrs.replace(h1_2, bad_h1)
+        _check(b"X-Bolt-Commit: b3:" + b3_commit + b"\n" in patch_hdrs, f"patch-headers lack the forge-comment commit digest:\n{patch_hdrs!r}")
+        bad_hdrs = patch_hdrs.replace(b3_commit, bad_b3)
         _run(["jj-bolt", "verify-patch-headers", "main"], cwd=ws1, env=env, stdin_bytes=bad_hdrs, expect_rc=1)
         print("[ok] 5. forge-comment, tag-name, [bolt] template badge, and patch-headers")
 

@@ -16,9 +16,15 @@ via L3 conformance vectors (`TestVectors.lean` / `tests/lean_conformance.rs`):
    an RFC 5322 folded continuation line (`SP` or `HTAB`) before any header
    always fails closed.
 3. **Version & Uniqueness Enforcement (`finishFields_rejects_missing_version`,
-   `parseLogicalHeaders_rejects_bad_version`,
-   `parseLogicalHeaders_rejects_dup_commit`):** missing or unsupported
-   `X-Bolt-Version` and duplicate `X-Bolt-Commit` headers fail closed. -/
+   `parseLogicalHeaders_rejects_bad_version`, `applyVersion_rejects_conflict`,
+   `parseLogicalHeaders_rejects_dup_commit`):** missing, unsupported (not `1`
+   or `2`) or conflicting `X-Bolt-Version` headers and duplicate
+   `X-Bolt-Commit` headers fail closed.
+4. **One Digest Form per Message (`finishFields_rejects_mixed_commit`):**
+   an `X-Bolt-Commit` value in `b3:<52-crockford>` form under
+   `X-Bolt-Version: 1`, or in legacy `blake3 <64-hex>` form under
+   `X-Bolt-Version: 2`, fails closed. (`finishFields` applies the same rule
+   to the tree and parent values; the theorem covers the commit value.) -/
 
 namespace JjBolt.PatchHeaders
 
@@ -39,6 +45,19 @@ def isLowerHexChar (c : Char) : Bool :=
 
 def isValidDigest (s : String) : Bool :=
   s.toList.length == 64 && s.toList.all isLowerHexChar
+
+def crockfordAlphabet : List Char := "0123456789abcdefghjkmnpqrstvwxyz".toList
+
+def isCrockfordChar (c : Char) : Bool := crockfordAlphabet.contains c
+
+/-- `b3:` + 52 lowercase Crockford Base32 characters ending in `0` or `g`
+    (same rule as `JjBolt.ForgeComment.isValidB3Chars`). -/
+def isValidB3Chars : List Char → Bool
+  | 'b' :: '3' :: ':' :: rest =>
+    rest.length == 52 && rest.all isCrockfordChar && (rest.getLast? == some '0' || rest.getLast? == some 'g')
+  | _ => false
+
+def isValidB3 (s : String) : Bool := isValidB3Chars s.toList
 
 def stripOneCR (s : String) : String :=
   match s.toList.reverse with
@@ -99,11 +118,29 @@ def stripPrefix (pfx s : String) : Option String :=
     none
 
 structure Fields where
-  versionSeen : Bool := false
+  version : Option String := none
   commitB3 : Option String := none
   treeB3 : Option String := none
   parentB3sRev : List String := []
 deriving DecidableEq, Repr
+
+/-- `X-Bolt-Version` handling: only `1` or `2`, and repeated headers must agree. -/
+def applyVersion (f : Fields) (v : String) : Except String Fields :=
+  if v != "1" && v != "2" then .error "unsupported X-Bolt-Version"
+  else match f.version with
+    | some prev => if prev != v then .error "conflicting X-Bolt-Version headers" else .ok f
+    | none => .ok { f with version := some v }
+
+/-- One `X-Bolt-Commit` / `X-Bolt-Tree` / `X-Bolt-Parent` value: legacy
+    `blake3 <64-hex>` (kept as the hex) or `b3:<52-crockford>` (kept whole),
+    matching `parse_patch_digest`. -/
+def parseDigestVal (v : String) : Except String String :=
+  match stripPrefix "blake3 " v with
+  | some hex => if isValidDigest hex then .ok hex else .error "invalid X-Bolt hex digest"
+  | none =>
+    if hasPrefix "b3:" v then
+      if isValidB3 v then .ok v else .error "invalid X-Bolt b3 digest"
+    else .error "X-Bolt digest must be blake3 <64-hex> or b3:<52-crockford>"
 
 def parseLogicalHeaders : List String → Fields → Except String Fields
   | [], f => .ok f
@@ -117,39 +154,45 @@ def parseLogicalHeaders : List String → Fields → Except String Fields
       else
         let v := trimHdrWs rawVal
         if nameLow == "x-bolt-version" then
-          if v != "1" then .error "unsupported X-Bolt-Version"
-          else parseLogicalHeaders rest { f with versionSeen := true }
+          match applyVersion f v with
+          | .error e => .error e
+          | .ok f' => parseLogicalHeaders rest f'
         else if nameLow == "x-bolt-commit" then
-          match stripPrefix "blake3 " v with
-          | none => .error "X-Bolt-Commit must start with blake3"
-          | some hex =>
-            if !isValidDigest hex then .error "invalid X-Bolt-Commit hex"
-            else match f.commitB3 with
+          match parseDigestVal v with
+          | .error e => .error e
+          | .ok d =>
+            match f.commitB3 with
             | some _ => .error "duplicate X-Bolt-Commit header"
-            | none => parseLogicalHeaders rest { f with commitB3 := some hex }
+            | none => parseLogicalHeaders rest { f with commitB3 := some d }
         else if nameLow == "x-bolt-tree" then
-          match stripPrefix "blake3 " v with
-          | none => .error "X-Bolt-Tree must start with blake3"
-          | some hex =>
-            if !isValidDigest hex then .error "invalid X-Bolt-Tree hex"
-            else match f.treeB3 with
+          match parseDigestVal v with
+          | .error e => .error e
+          | .ok d =>
+            match f.treeB3 with
             | some _ => .error "duplicate X-Bolt-Tree header"
-            | none => parseLogicalHeaders rest { f with treeB3 := some hex }
+            | none => parseLogicalHeaders rest { f with treeB3 := some d }
         else if nameLow == "x-bolt-parent" then
-          match stripPrefix "blake3 " v with
-          | none => .error "X-Bolt-Parent must start with blake3"
-          | some hex =>
-            if !isValidDigest hex then .error "invalid X-Bolt-Parent hex"
-            else parseLogicalHeaders rest { f with parentB3sRev := hex :: f.parentB3sRev }
+          match parseDigestVal v with
+          | .error e => .error e
+          | .ok d => parseLogicalHeaders rest { f with parentB3sRev := d :: f.parentB3sRev }
         else
           parseLogicalHeaders rest f
 
+/-- `b3:` form (version 2); a v1 hex digest never starts with `b3:`. -/
+def isB3Form (d : String) : Bool := hasPrefix "b3:" d
+
 def finishFields (f : Fields) : Except String Provenance :=
-  if !f.versionSeen then .error "missing X-Bolt-Version: 1 header"
-  else match f.commitB3, f.treeB3 with
-  | some c, some t => .ok ⟨c, t, f.parentB3sRev.reverse⟩
-  | none, _ => .error "missing X-Bolt-Commit header"
-  | _, none => .error "missing X-Bolt-Tree header"
+  match f.version with
+  | none => .error "missing X-Bolt-Version header"
+  | some ver =>
+    match f.commitB3, f.treeB3 with
+    | some c, some t =>
+      let want := ver == "2"
+      if isB3Form c == want && isB3Form t == want && f.parentB3sRev.all (fun d => isB3Form d == want) then
+        .ok ⟨c, t, f.parentB3sRev.reverse⟩
+      else .error "X-Bolt-* digests must all use the X-Bolt-Version form"
+    | none, _ => .error "missing X-Bolt-Commit header"
+    | _, none => .error "missing X-Bolt-Tree header"
 
 def splitLinesGo : List Char → List Char → List String
   | [], cur => [String.ofList cur.reverse]
@@ -220,6 +263,11 @@ theorem unfoldHeaders_rejects_leading_continuation (first : String) (rest : List
     unfoldHeaders (first :: rest) = .error "RFC 5322 continuation line before any header" := by
   simp [unfoldHeaders, unfoldHeadersGo, hne, hws]
 
+private theorem applyVersion_commit {f f' : Fields} {v : String} (h : applyVersion f v = .ok f') :
+    f'.commitB3 = f.commitB3 := by
+  unfold applyVersion at h
+  split at h <;> (try split at h) <;> (try split at h) <;> (cases h) <;> rfl
+
 private theorem parseLogicalHeaders_append_err (a b : List String) (f : Fields)
     (hfail : ∀ f', ∃ e, parseLogicalHeaders b f' = .error e) :
     ∃ e, parseLogicalHeaders (a ++ b) f = .error e := by
@@ -239,61 +287,48 @@ private theorem parseLogicalHeaders_append_err (a b : List String) (f : Fields)
         cases (lowerString rawName == "x-bolt-version") with
         | true =>
           simp only [↓reduceIte]
-          cases (trimHdrWs rawVal != "1") with
-          | true => exact ⟨"unsupported X-Bolt-Version", by simp⟩
-          | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih { f with versionSeen := true }
+          cases applyVersion f (trimHdrWs rawVal) with
+          | error e => exact ⟨e, rfl⟩
+          | ok f' => exact ih f'
         | false =>
           simp only [Bool.false_eq_true, ↓reduceIte]
           cases (lowerString rawName == "x-bolt-commit") with
           | true =>
             simp only [↓reduceIte]
-            cases stripPrefix "blake3 " (trimHdrWs rawVal) with
-            | none => exact ⟨"X-Bolt-Commit must start with blake3", rfl⟩
-            | some hex =>
-              cases hd1 : isValidDigest hex with
-              | false => exact ⟨"invalid X-Bolt-Commit hex", by simp [hd1]⟩
-              | true =>
-                simp only [hd1, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                cases f.commitB3 with
-                | some _ => exact ⟨"duplicate X-Bolt-Commit header", rfl⟩
-                | none => exact ih { f with commitB3 := some hex }
+            cases parseDigestVal (trimHdrWs rawVal) with
+            | error e => exact ⟨e, rfl⟩
+            | ok d =>
+              cases f.commitB3 with
+              | some _ => exact ⟨"duplicate X-Bolt-Commit header", rfl⟩
+              | none => exact ih { f with commitB3 := some d }
           | false =>
             simp only [Bool.false_eq_true, ↓reduceIte]
             cases (lowerString rawName == "x-bolt-tree") with
             | true =>
               simp only [↓reduceIte]
-              cases stripPrefix "blake3 " (trimHdrWs rawVal) with
-              | none => exact ⟨"X-Bolt-Tree must start with blake3", rfl⟩
-              | some hex =>
-                cases hd2 : isValidDigest hex with
-                | false => exact ⟨"invalid X-Bolt-Tree hex", by simp [hd2]⟩
-                | true =>
-                  simp only [hd2, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                  cases f.treeB3 with
-                  | some _ => exact ⟨"duplicate X-Bolt-Tree header", rfl⟩
-                  | none => exact ih { f with treeB3 := some hex }
+              cases parseDigestVal (trimHdrWs rawVal) with
+              | error e => exact ⟨e, rfl⟩
+              | ok d =>
+                cases f.treeB3 with
+                | some _ => exact ⟨"duplicate X-Bolt-Tree header", rfl⟩
+                | none => exact ih { f with treeB3 := some d }
             | false =>
               simp only [Bool.false_eq_true, ↓reduceIte]
               cases (lowerString rawName == "x-bolt-parent") with
               | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih f
               | true =>
                 simp only [↓reduceIte]
-                cases stripPrefix "blake3 " (trimHdrWs rawVal) with
-                | none => exact ⟨"X-Bolt-Parent must start with blake3", rfl⟩
-                | some hex =>
-                  cases hd3 : isValidDigest hex with
-                  | false => exact ⟨"invalid X-Bolt-Parent hex", by simp [hd3]⟩
-                  | true =>
-                    simp only [hd3, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                    exact ih { f with parentB3sRev := hex :: f.parentB3sRev }
+                cases parseDigestVal (trimHdrWs rawVal) with
+                | error e => exact ⟨e, rfl⟩
+                | ok d => exact ih { f with parentB3sRev := d :: f.parentB3sRev }
 
 /-- **Unsupported `X-Bolt-Version` Rejection:** any `X-Bolt-Version` header
-    whose trimmed value is not `"1"` fails closed. -/
+    whose trimmed value is neither `"1"` nor `"2"` fails closed. -/
 theorem parseLogicalHeaders_rejects_bad_version
     (pre post : List String) (hdr rawName rawVal : String) (f : Fields)
     (hsp : splitColon hdr = some (rawName, rawVal))
     (hname : lowerString rawName = "x-bolt-version")
-    (hbad : trimHdrWs rawVal ≠ "1") :
+    (hbad1 : trimHdrWs rawVal ≠ "1") (hbad2 : trimHdrWs rawVal ≠ "2") :
     ∃ e, parseLogicalHeaders (pre ++ hdr :: post) f = .error e := by
   apply parseLogicalHeaders_append_err pre (hdr :: post) f
   intro f0
@@ -301,14 +336,36 @@ theorem parseLogicalHeaders_rejects_bad_version
   rw [hsp]; dsimp only
   rw [hname]
   have hpfx : hasPrefix "x-bolt-" "x-bolt-version" = true := rfl
-  have hne : (trimHdrWs rawVal != "1") = true := bne_iff_ne.mpr hbad
-  exact ⟨"unsupported X-Bolt-Version", by simp [hpfx, hne]⟩
+  exact ⟨"unsupported X-Bolt-Version", by simp [hpfx, applyVersion, hbad1, hbad2]⟩
 
-/-- **Missing `X-Bolt-Version: 1` Rejection:** finishing without seeing
-    `X-Bolt-Version: 1` always fails closed. -/
-theorem finishFields_rejects_missing_version (f : Fields) (h : f.versionSeen = false) :
-    finishFields f = .error "missing X-Bolt-Version: 1 header" := by
+/-- **Conflicting `X-Bolt-Version` Rejection:** once a version is recorded, an
+    `X-Bolt-Version` header with a different value fails closed. -/
+theorem applyVersion_rejects_conflict (f : Fields) (prev v : String)
+    (hprev : f.version = some prev) (hne : prev ≠ v) :
+    ∃ e, applyVersion f v = .error e := by
+  unfold applyVersion
+  split
+  · exact ⟨_, rfl⟩
+  · rw [hprev]; exact ⟨"conflicting X-Bolt-Version headers", by simp [hne]⟩
+
+/-- **Missing `X-Bolt-Version` Rejection:** finishing without seeing a
+    supported `X-Bolt-Version` header always fails closed. -/
+theorem finishFields_rejects_missing_version (f : Fields) (h : f.version = none) :
+    finishFields f = .error "missing X-Bolt-Version header" := by
   simp [finishFields, h]
+
+/-- **Mixed Digest Forms Rejection:** an `X-Bolt-Commit` value whose form
+    (`b3:` or legacy hex) does not match the `X-Bolt-Version` (`2` or `1`)
+    fails closed. -/
+theorem finishFields_rejects_mixed_commit (f : Fields) (ver c t : String)
+    (hv : f.version = some ver) (hc : f.commitB3 = some c) (ht : f.treeB3 = some t)
+    (hform : (isB3Form c == (ver == "2")) = false) :
+    ∃ e, finishFields f = .error e := by
+  unfold finishFields
+  rw [hv]; dsimp only
+  rw [hc, ht]; dsimp only
+  rw [hform]
+  exact ⟨"X-Bolt-* digests must all use the X-Bolt-Version form", by simp⟩
 
 /-- **Duplicate `X-Bolt-Commit` Rejection:** two `X-Bolt-Commit` headers in
     the header block always fail closed. -/
@@ -328,89 +385,70 @@ theorem parseLogicalHeaders_rejects_dup_commit
   rw [hsp1]; dsimp only
   rw [hn1, hpfx]
   simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hnotv, beq_self_eq_true]
-  cases stripPrefix "blake3 " (trimHdrWs v1) with
-  | none => exact ⟨"X-Bolt-Commit must start with blake3", rfl⟩
-  | some hex1 =>
-    cases hd1 : isValidDigest hex1 with
-    | false => exact ⟨"invalid X-Bolt-Commit hex", by simp [hd1]⟩
-    | true =>
-      simp only [hd1, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-      cases f0.commitB3 with
-      | some _ => exact ⟨"duplicate X-Bolt-Commit header", rfl⟩
-      | none =>
-        have hmid : ∀ (ms : List String) (fm : Fields), fm.commitB3 = some hex1 →
-            ∃ e, parseLogicalHeaders (ms ++ h2 :: post) fm = .error e := by
-          intro ms
-          induction ms with
-          | nil =>
-            intro fm hfm
-            rw [List.nil_append]; unfold parseLogicalHeaders
-            rw [hsp2]; dsimp only
-            rw [hn2, hpfx]
-            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hnotv, beq_self_eq_true]
-            cases stripPrefix "blake3 " (trimHdrWs v2) with
-            | none => exact ⟨"X-Bolt-Commit must start with blake3", rfl⟩
-            | some hex2 =>
-              cases hd2 : isValidDigest hex2 with
-              | false => exact ⟨"invalid X-Bolt-Commit hex", by simp [hd2]⟩
-              | true => exact ⟨"duplicate X-Bolt-Commit header", by simp [hd2, hfm]⟩
-          | cons mhd mtl ih =>
-            intro fm hfm
-            rw [List.cons_append]; unfold parseLogicalHeaders
-            cases splitColon mhd with
-            | none => exact ih fm hfm
-            | some nv =>
-              rcases nv with ⟨mn, mv⟩; dsimp only
-              cases hasPrefix "x-bolt-" (lowerString mn) with
-              | false => simp only [Bool.not_false, ↓reduceIte]; exact ih fm hfm
+  cases parseDigestVal (trimHdrWs v1) with
+  | error e => exact ⟨e, rfl⟩
+  | ok d1 =>
+    cases f0.commitB3 with
+    | some _ => exact ⟨"duplicate X-Bolt-Commit header", rfl⟩
+    | none =>
+      have hmid : ∀ (ms : List String) (fm : Fields), fm.commitB3 = some d1 →
+          ∃ e, parseLogicalHeaders (ms ++ h2 :: post) fm = .error e := by
+        intro ms
+        induction ms with
+        | nil =>
+          intro fm hfm
+          rw [List.nil_append]; unfold parseLogicalHeaders
+          rw [hsp2]; dsimp only
+          rw [hn2, hpfx]
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hnotv, beq_self_eq_true]
+          cases parseDigestVal (trimHdrWs v2) with
+          | error e => exact ⟨e, rfl⟩
+          | ok d2 => exact ⟨"duplicate X-Bolt-Commit header", by simp [hfm]⟩
+        | cons mhd mtl ih =>
+          intro fm hfm
+          rw [List.cons_append]; unfold parseLogicalHeaders
+          cases splitColon mhd with
+          | none => exact ih fm hfm
+          | some nv =>
+            rcases nv with ⟨mn, mv⟩; dsimp only
+            cases hasPrefix "x-bolt-" (lowerString mn) with
+            | false => simp only [Bool.not_false, ↓reduceIte]; exact ih fm hfm
+            | true =>
+              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+              cases (lowerString mn == "x-bolt-version") with
               | true =>
-                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                cases (lowerString mn == "x-bolt-version") with
+                simp only [↓reduceIte]
+                cases hav : applyVersion fm (trimHdrWs mv) with
+                | error e => exact ⟨e, rfl⟩
+                | ok fm' => exact ih fm' (by rw [applyVersion_commit hav]; exact hfm)
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                cases (lowerString mn == "x-bolt-commit") with
                 | true =>
                   simp only [↓reduceIte]
-                  cases (trimHdrWs mv != "1") with
-                  | true => exact ⟨"unsupported X-Bolt-Version", by simp⟩
-                  | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih { fm with versionSeen := true } hfm
+                  cases parseDigestVal (trimHdrWs mv) with
+                  | error e => exact ⟨e, rfl⟩
+                  | ok d => exact ⟨"duplicate X-Bolt-Commit header", by simp [hfm]⟩
                 | false =>
                   simp only [Bool.false_eq_true, ↓reduceIte]
-                  cases (lowerString mn == "x-bolt-commit") with
+                  cases (lowerString mn == "x-bolt-tree") with
                   | true =>
                     simp only [↓reduceIte]
-                    cases stripPrefix "blake3 " (trimHdrWs mv) with
-                    | none => exact ⟨"X-Bolt-Commit must start with blake3", rfl⟩
-                    | some hex =>
-                      cases hdm : isValidDigest hex with
-                      | false => exact ⟨"invalid X-Bolt-Commit hex", by simp [hdm]⟩
-                      | true => exact ⟨"duplicate X-Bolt-Commit header", by simp [hdm, hfm]⟩
+                    cases parseDigestVal (trimHdrWs mv) with
+                    | error e => exact ⟨e, rfl⟩
+                    | ok d =>
+                      cases fm.treeB3 with
+                      | some _ => exact ⟨"duplicate X-Bolt-Tree header", rfl⟩
+                      | none => exact ih { fm with treeB3 := some d } hfm
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte]
-                    cases (lowerString mn == "x-bolt-tree") with
+                    cases (lowerString mn == "x-bolt-parent") with
+                    | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih fm hfm
                     | true =>
                       simp only [↓reduceIte]
-                      cases stripPrefix "blake3 " (trimHdrWs mv) with
-                      | none => exact ⟨"X-Bolt-Tree must start with blake3", rfl⟩
-                      | some hex =>
-                        cases hdt : isValidDigest hex with
-                        | false => exact ⟨"invalid X-Bolt-Tree hex", by simp [hdt]⟩
-                        | true =>
-                          simp only [hdt, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                          cases fm.treeB3 with
-                          | some _ => exact ⟨"duplicate X-Bolt-Tree header", rfl⟩
-                          | none => exact ih { fm with treeB3 := some hex } hfm
-                    | false =>
-                      simp only [Bool.false_eq_true, ↓reduceIte]
-                      cases (lowerString mn == "x-bolt-parent") with
-                      | false => simp only [Bool.false_eq_true, ↓reduceIte]; exact ih fm hfm
-                      | true =>
-                        simp only [↓reduceIte]
-                        cases stripPrefix "blake3 " (trimHdrWs mv) with
-                        | none => exact ⟨"X-Bolt-Parent must start with blake3", rfl⟩
-                        | some hex =>
-                          cases hdp : isValidDigest hex with
-                          | false => exact ⟨"invalid X-Bolt-Parent hex", by simp [hdp]⟩
-                          | true =>
-                            simp only [hdp, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                            exact ih { fm with parentB3sRev := hex :: fm.parentB3sRev } hfm
-        exact hmid mid { f0 with commitB3 := some hex1 } rfl
+                      cases parseDigestVal (trimHdrWs mv) with
+                      | error e => exact ⟨e, rfl⟩
+                      | ok d => exact ih { fm with parentB3sRev := d :: fm.parentB3sRev } hfm
+      exact hmid mid { f0 with commitB3 := some d1 } rfl
 
 end JjBolt.PatchHeaders

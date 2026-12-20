@@ -5,13 +5,14 @@
 
 use crate::VERSION;
 use crate::boundaries::{
-    check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
-    parse_patch_headers_bytes, upsert_forge_comment, verify_provenance, verify_tree_provenance,
+    BoundaryVersion, check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta,
+    parse_forge_comment, parse_patch_headers_bytes, upsert_forge_comment, verify_provenance, verify_provenance_h3, verify_tree_provenance,
+    verify_tree_provenance_h3,
 };
 use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
 use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
-use git_bolt::chain::verify_commit_v3_oid;
 use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit_oid, verify_commit_chain_in_session_oid};
+use git_bolt::chain::{compute_commit_tree_v3_oid, verify_commit_v3_oid};
 use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{CommitDigestPin, agree, decode_lower_hex, extract_digest_pin_from_refname, to_hex};
 use git_bolt::hooks::{format_inspection_human, inspect_revision_links, read_bounded_stdin, set_missing_policy};
@@ -43,7 +44,7 @@ Core commands:
   jj-bolt version
 
 Cross-boundary smuggling commands:
-  jj-bolt forge-comment [<rev>] [--upsert]            print (or upsert into stdin PR body) `<!-- bolt:v1 ... -->`
+  jj-bolt forge-comment [<rev>] [--upsert]            print (or upsert into stdin PR body) `<!-- bolt:v2 ... -->`
   jj-bolt verify-forge-comment [<rev>] [--tree-only] [--text <md>]  verify PR comment from stdin (or --text)
   jj-bolt patch-headers [<rev>]                       print RFC 5322 `X-Bolt-*` headers for email patches
   jj-bolt verify-patch-headers [<rev>] [--tree-only]  verify RFC 5322 `X-Bolt-*` patch headers from stdin
@@ -517,6 +518,55 @@ fn load_verified_tree_provenance(rev: &str) -> Result<crate::boundaries::Verifie
     verify_tree_provenance(&mut repo, &resolved)
 }
 
+/// Full `bolt:v2` provenance (H3 commit, tree and parent IDs), enforcing an
+/// optional `+b3-` or legacy `+blake3-` pin carried in the revision argument.
+fn load_verified_provenance_h3(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
+    let pin = extract_pin_from_jj_rev_arg(rev)?;
+    let resolved = Jj::resolve_rev(rev)?;
+    let git_root = Jj::git_root()?;
+    let mut repo = GitRepo::open(Some(&git_root))?;
+    if let Some(CommitDigestPin::LegacyH1(expected)) = pin {
+        let legacy = verify_provenance(&mut repo, &resolved)?;
+        if legacy.commit_b3 != expected {
+            return Err(format!(
+                "BLAKE3 refname pin mismatch for {}: expected blake3:{}, got blake3:{}",
+                sanitize_for_tty(rev),
+                to_hex(&expected),
+                to_hex(&legacy.commit_b3)
+            ));
+        }
+    }
+    let p = verify_provenance_h3(&mut repo, &resolved)?;
+    if let Some(CommitDigestPin::H3(expected)) = pin
+        && *expected.as_bytes() != p.commit_b3
+    {
+        return Err(format!(
+            "BLAKE3 refname pin mismatch for {}: expected b3:{}, got {}",
+            sanitize_for_tty(rev),
+            expected.to_crockford(),
+            BoundaryVersion::V2.display(&p.commit_b3)
+        ));
+    }
+    Ok(p)
+}
+
+/// Provenance in the digest family a parsed boundary value uses: full, or
+/// tree-only (no parent walk) unless the revision carries a digest pin.
+fn load_boundary_provenance(rev: &str, version: BoundaryVersion, tree_only: bool) -> Result<crate::boundaries::VerifiedProvenance, String> {
+    let pinned = extract_pin_from_jj_rev_arg(rev)?.is_some();
+    match (version, tree_only && !pinned) {
+        (BoundaryVersion::V1, false) => load_verified_provenance(rev),
+        (BoundaryVersion::V1, true) => load_verified_tree_provenance(rev),
+        (BoundaryVersion::V2, false) => load_verified_provenance_h3(rev),
+        (BoundaryVersion::V2, true) => {
+            let resolved = Jj::resolve_rev(rev)?;
+            let git_root = Jj::git_root()?;
+            let mut repo = GitRepo::open(Some(&git_root))?;
+            verify_tree_provenance_h3(&mut repo, &resolved)
+        }
+    }
+}
+
 fn cmd_fsck(args: &[String]) -> Result<i32, String> {
     if !args.is_empty() {
         return Err("usage: jj-bolt fsck".into());
@@ -801,7 +851,7 @@ fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
             other => set_optional_rev(&mut rev, other, "usage: jj-bolt forge-comment [<rev>] [--upsert]")?,
         }
     }
-    let prov = load_verified_provenance(rev.as_deref().unwrap_or("@"))?;
+    let prov = load_verified_provenance_h3(rev.as_deref().unwrap_or("@"))?;
     if upsert {
         let body = read_stdin_bounded(4 * 1024 * 1024)?;
         print!("{}", upsert_forge_comment(&body, &prov)?);
@@ -814,7 +864,7 @@ fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
 fn cmd_verify_boundary(
     args: &[String],
     cmd_name: &str,
-    label: &str,
+    label: fn(BoundaryVersion) -> &'static str,
     allow_text_flag: bool,
     parse: fn(&[u8]) -> Result<crate::boundaries::ExpectedProvenance, String>,
     check: fn(&crate::boundaries::VerifiedProvenance, &crate::boundaries::ExpectedProvenance, bool) -> Result<(), String>,
@@ -844,13 +894,14 @@ fn cmd_verify_boundary(
     };
     let expected = parse(&input)?;
     let rev_s = rev.as_deref().unwrap_or("@");
-    let actual = if tree_only { load_verified_tree_provenance(rev_s)? } else { load_verified_provenance(rev_s)? };
+    let actual = load_boundary_provenance(rev_s, expected.version, tree_only)?;
     check(&actual, &expected, tree_only)?;
     println!(
-        "OK {} ({label} {} verified: tree={})",
+        "OK {} ({} {} verified: tree={})",
         sanitize_for_tty(rev_s),
+        label(expected.version),
         if tree_only { "tree-only" } else { "commit+tree+parents" },
-        to_hex(&actual.tree_b3)
+        actual.version.display(&actual.tree_b3)
     );
     Ok(0)
 }
@@ -861,18 +912,18 @@ fn parse_forge_comment_input(bytes: &[u8]) -> Result<crate::boundaries::Expected
 }
 
 fn cmd_verify_forge_comment(args: &[String]) -> Result<i32, String> {
-    cmd_verify_boundary(args, "verify-forge-comment", "bolt:v1", true, parse_forge_comment_input, check_forge_comment)
+    cmd_verify_boundary(args, "verify-forge-comment", BoundaryVersion::forge_tag, true, parse_forge_comment_input, check_forge_comment)
 }
 
 fn cmd_patch_headers(args: &[String]) -> Result<i32, String> {
     let rev = parse_optional_single_rev(args, "usage: jj-bolt patch-headers [<rev>]")?;
-    let prov = load_verified_provenance(rev)?;
+    let prov = load_verified_provenance_h3(rev)?;
     print!("{}", format_patch_headers(&prov));
     Ok(0)
 }
 
 fn cmd_verify_patch_headers(args: &[String]) -> Result<i32, String> {
-    cmd_verify_boundary(args, "verify-patch-headers", "X-Bolt-*", false, parse_patch_headers_bytes, check_patch_headers)
+    cmd_verify_boundary(args, "verify-patch-headers", |_| "X-Bolt-*", false, parse_patch_headers_bytes, check_patch_headers)
 }
 
 fn cmd_tag_name(args: &[String]) -> Result<i32, String> {
@@ -900,7 +951,11 @@ fn cmd_release_meta(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
     let prov = load_verified_provenance(rev.as_deref().unwrap_or("@"))?;
-    print!("{}", format_release_meta(&prov, &fmt)?);
+    let mut repo = GitRepo::open(Some(&Jj::git_root()?))?;
+    let ctx = ContextKeys::new();
+    let commit_h3 = verify_commit_v3_oid(&mut repo, &ctx, &prov.commit_oid).map_err(|e| e.message)?;
+    let tree_h3 = compute_commit_tree_v3_oid(&mut repo, &ctx, &prov.commit_oid).map_err(|e| e.message)?;
+    print!("{}", format_release_meta(&prov, &commit_h3, &tree_h3, &fmt)?);
     Ok(0)
 }
 

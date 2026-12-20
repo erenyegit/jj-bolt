@@ -62,7 +62,7 @@ FAULTS = [
     (
         "skip_conflicting_forge_comment_check",
         "src/boundaries.rs",
-        "            if prev != &parsed {\n                return Err(\"conflicting bolt:v1 comments found in document\".into());\n            }",
+        "            if prev != &parsed {\n                return Err(\"conflicting bolt comments found in document\".into());\n            }",
         "            let _ = (prev, &parsed);",
     ),
     (
@@ -94,6 +94,36 @@ FAULTS = [
         "src/shim.rs",
         "    if let Some(CommitDigestPin::H3(expected)) = pin {",
         "    if let Some(CommitDigestPin::H3(expected)) = pin.filter(|_| false) {",
+    ),
+    (
+        "forge_comment_emits_legacy_h1",
+        "src/cli.rs",
+        "    let prov = load_verified_provenance_h3(rev.as_deref().unwrap_or(\"@\"))?;\n    if upsert {",
+        "    let prov = load_verified_provenance(rev.as_deref().unwrap_or(\"@\"))?;\n    if upsert {",
+    ),
+    (
+        "patch_headers_emit_legacy_h1",
+        "src/cli.rs",
+        "    let prov = load_verified_provenance_h3(rev)?;\n    print!(\"{}\", format_patch_headers(&prov));",
+        "    let prov = load_verified_provenance(rev)?;\n    print!(\"{}\", format_patch_headers(&prov));",
+    ),
+    (
+        "ignore_legacy_v1_forge_comments",
+        "src/boundaries.rs",
+        "        for version in [BoundaryVersion::V1, BoundaryVersion::V2] {\n            if let Some(body) = inner.strip_prefix(version.forge_tag())",
+        "        for version in [BoundaryVersion::V2] {\n            if let Some(body) = inner.strip_prefix(version.forge_tag())",
+    ),
+    (
+        "accept_bare_crockford_digest",
+        "src/boundaries.rs",
+        "                let c = s.strip_prefix(\"b3:\").ok_or_else(|| format!(\"bolt:v2 digest {s:?} must be b3:<52-crockford>\"))?;",
+        "                let c = s.strip_prefix(\"b3:\").unwrap_or(s);",
+    ),
+    (
+        "accept_mixed_patch_digest_forms",
+        "src/boundaries.rs",
+        "        if commit.0 != version || tree.0 != version || self.parent_b3s.iter().any(|p| p.0 != version) {",
+        "        if false && (commit.0 != version || tree.0 != version || self.parent_b3s.iter().any(|p| p.0 != version)) {",
     ),
     (
         "skip_provenance_b3_pin_check",

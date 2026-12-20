@@ -96,6 +96,34 @@ fn run_jj_bolt_raw(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .expect("spawn jj-bolt")
 }
 
+fn run_jj_bolt_stdin(dir: &Path, home: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(jj_bolt_bin())
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("APPDATA", home.join(".config"))
+        .env("JJ_CONFIG", home.join(".config/jj/config.toml"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", path_with_bins())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn jj-bolt");
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().expect("wait for jj-bolt")
+}
+
+/// Legacy `bolt:v1` forge comment and `X-Bolt-Version: 1` headers for `rev`,
+/// built with the library because `forge-comment` and `patch-headers` now emit only v2.
+fn legacy_v1_boundary_values(git_dir: &Path, rev: &str) -> (String, String) {
+    let mut repo = GitRepo::open(Some(git_dir)).unwrap();
+    let prov = jj_bolt::boundaries::verify_provenance(&mut repo, rev).unwrap();
+    (jj_bolt::boundaries::format_forge_comment(&prov), jj_bolt::boundaries::format_patch_headers(&prov))
+}
+
 /// Legacy H1 (`git-bolt-blake3-v1`) commit digest, which git-bolt 5 no longer
 /// prints but still verifies read-only (`--expect <64-hex>`, `+blake3-` pins).
 fn legacy_h1(git_dir: &Path, rev: &str) -> String {
@@ -294,6 +322,76 @@ fn id_is_shared_across_the_push_boundary_where_the_legacy_h1_id_is_not() {
         assert!(!bad_pin.status.success(), "a wrong pin {zero_pin:?} must fail");
         assert!(String::from_utf8_lossy(&bad_pin.stderr).contains("digest mismatch"), "{}", String::from_utf8_lossy(&bad_pin.stderr));
     }
+
+    // Issue #33: a forge comment and patch headers Bob makes from his own unstamped
+    // commit verify in full against the stamped copy Carol fetched.
+    let fc_out = run_jj_bolt_raw(&bob, &home, &["forge-comment", "main"]);
+    assert!(fc_out.status.success(), "{}", String::from_utf8_lossy(&fc_out.stderr));
+    let fc = String::from_utf8_lossy(&fc_out.stdout).trim().to_owned();
+    assert!(fc.starts_with(&format!("<!-- bolt:v2 commit=b3:{local_id} tree=b3:")), "{fc}");
+    let ph_out = run_jj_bolt_raw(&bob, &home, &["patch-headers", "main"]);
+    assert!(ph_out.status.success(), "{}", String::from_utf8_lossy(&ph_out.stderr));
+    let ph = String::from_utf8_lossy(&ph_out.stdout).into_owned();
+    assert!(ph.starts_with(&format!("X-Bolt-Version: 2\nX-Bolt-Commit: b3:{local_id}\n")), "{ph}");
+    assert!(ph.lines().all(|l| l.len() <= 78), "{ph}");
+    let mbox = format!("From: Bob <bob@example.com>\nSubject: [PATCH] bob\n{ph}\nbody\n");
+    let vfc = run_jj_bolt_raw(&carol, &home, &["verify-forge-comment", "main@origin", "--text", &fc]);
+    assert!(vfc.status.success(), "{}", String::from_utf8_lossy(&vfc.stderr));
+    assert!(String::from_utf8_lossy(&vfc.stdout).contains("(bolt:v2 commit+tree+parents verified: tree=b3:"), "{}", String::from_utf8_lossy(&vfc.stdout));
+    let vph = run_jj_bolt_stdin(&carol, &home, &["verify-patch-headers", "main@origin"], mbox.as_bytes());
+    assert!(vph.status.success(), "{}", String::from_utf8_lossy(&vph.stderr));
+    // Carol's own forge comment for the stamped copy is the same line.
+    let carol_fc = run_jj_bolt_raw(&carol, &home, &["forge-comment", "main@origin"]);
+    assert_eq!(String::from_utf8_lossy(&carol_fc.stdout).trim(), fc);
+    // A `+b3-` pin is checked against the H3 commit ID; a wrong one fails closed.
+    run_jj(&carol, &home, &["bolt", "verify-forge-comment", &format!("rel+b3-{remote_id}"), "--text", &fc]);
+    // Both pin forms are enforced by forge-comment, patch-headers and the v2 verifiers.
+    let old_pin = format!("old+blake3-{remote_h1}");
+    assert_eq!(String::from_utf8_lossy(&run_jj_bolt_raw(&carol, &home, &["forge-comment", &old_pin]).stdout).trim(), fc);
+    assert!(String::from_utf8_lossy(&run_jj_bolt_raw(&carol, &home, &["patch-headers", &old_pin]).stdout).starts_with(&ph));
+    run_jj(&carol, &home, &["bolt", "verify-forge-comment", &old_pin, "--text", &fc]);
+    for zero_pin in [format!("bad+b3-{}", "0".repeat(52)), format!("bad+blake3-{}", "0".repeat(64))] {
+        for out in [
+            run_jj_bolt_raw(&carol, &home, &["forge-comment", &zero_pin]),
+            run_jj_bolt_raw(&carol, &home, &["patch-headers", &zero_pin]),
+            run_jj_bolt_raw(&carol, &home, &["verify-forge-comment", &zero_pin, "--text", &fc]),
+            run_jj_bolt_stdin(&carol, &home, &["verify-patch-headers", &zero_pin], mbox.as_bytes()),
+        ] {
+            assert!(!out.status.success(), "a wrong pin {zero_pin:?} must fail closed");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("pin mismatch"), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+    }
+    // A tampered tree digest fails, also with --tree-only.
+    let tree_pos = fc.find(" tree=b3:").unwrap() + " tree=b3:".len();
+    let mut tampered = fc.clone();
+    let swap = if &fc[tree_pos..tree_pos + 1] == "0" { "1" } else { "0" };
+    tampered.replace_range(tree_pos..tree_pos + 1, swap);
+    for extra in [&[][..], &["--tree-only"][..]] {
+        let mut args = vec!["verify-forge-comment", "main@origin"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--text", &tampered]);
+        let out = run_jj_bolt_raw(&carol, &home, &args);
+        assert!(!out.status.success(), "a tampered tree must fail ({extra:?})");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("bolt:v2 tree mismatch"), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    // Read-only legacy v1 values: the ones from the stamped copy still verify in
+    // full; the ones from Bob's unstamped commit only pass --tree-only (the #33 gap).
+    let (remote_v1_fc, remote_v1_ph) = legacy_v1_boundary_values(&up, "refs/heads/main");
+    let vfc1 = run_jj_bolt_raw(&carol, &home, &["verify-forge-comment", "main@origin", "--text", &remote_v1_fc]);
+    assert!(vfc1.status.success(), "{}", String::from_utf8_lossy(&vfc1.stderr));
+    assert!(String::from_utf8_lossy(&vfc1.stdout).contains(&format!(
+        "(bolt:v1 commit+tree+parents verified: tree={}",
+        &remote_v1_fc[remote_v1_fc.find(" tree=").unwrap() + 6..remote_v1_fc.find(" parents=").unwrap()]
+    )));
+    let v1_mbox = format!("Subject: x\n{remote_v1_ph}\nbody\n");
+    assert!(run_jj_bolt_stdin(&carol, &home, &["verify-patch-headers", "main@origin"], v1_mbox.as_bytes()).status.success());
+    let (local_v1_fc, _) = legacy_v1_boundary_values(&bob_git, &bob_main);
+    assert!(!run_jj_bolt_raw(&carol, &home, &["verify-forge-comment", "main@origin", "--text", &local_v1_fc]).status.success());
+    assert!(run_jj_bolt_raw(&carol, &home, &["verify-forge-comment", "main@origin", "--tree-only", "--text", &local_v1_fc]).status.success());
+    // A v1 and a v2 comment side by side are rejected as conflicting.
+    let both = run_jj_bolt_raw(&carol, &home, &["verify-forge-comment", "main@origin", "--text", &format!("{remote_v1_fc}\n{fc}\n")]);
+    assert!(String::from_utf8_lossy(&both.stderr).contains("conflicting bolt comments"), "{}", String::from_utf8_lossy(&both.stderr));
 
     for removed in ["--v3", "--v4"] {
         let unknown = run_jj_bolt_raw(&carol, &home, &["id", removed, "main@origin"]);
@@ -643,10 +741,18 @@ fn tampered_fetch_and_clone_fail_closed_and_roll_back_atomically() {
     let bad_tag = run_jj_bolt_raw(&bob, &home, &["tag-name", "v1.0.0", &forged_oid.to_hex()]);
     assert!(!bad_tag.status.success(), "jj-bolt tag-name must fail closed on forged carrying commit");
     assert!(String::from_utf8_lossy(&bad_tag.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_tag.stderr));
-    // `release-meta`, `forge-comment` and `patch-headers` share the provenance path.
+    // `release-meta` and full checks of legacy `bolt:v1` comments use the H1 provenance
+    // path; `forge-comment` and `patch-headers` use the H3 one. Each fails closed.
     let bad_meta = run_jj_bolt_raw(&bob, &home, &["release-meta", &forged_oid.to_hex()]);
     assert!(!bad_meta.status.success(), "jj-bolt release-meta must fail closed on forged carrying commit");
     assert!(String::from_utf8_lossy(&bad_meta.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_meta.stderr));
+    let v1_comment = format!("<!-- bolt:v1 commit={} tree={} parents=none -->", "a".repeat(64), "b".repeat(64));
+    let bad_v1 = run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", &forged_oid.to_hex(), "--text", &v1_comment]);
+    assert!(!bad_v1.status.success(), "a bolt:v1 check must fail closed on forged carrying commit");
+    assert!(String::from_utf8_lossy(&bad_v1.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_v1.stderr));
+    let bad_fc = run_jj_bolt_raw(&bob, &home, &["forge-comment", &forged_oid.to_hex()]);
+    assert!(!bad_fc.status.success(), "jj-bolt forge-comment must fail closed on forged carrying commit");
+    assert!(String::from_utf8_lossy(&bad_fc.stderr).contains("bolt-links t mismatch"), "{}", String::from_utf8_lossy(&bad_fc.stderr));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -867,7 +973,7 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     let fc_out = run_jj_bolt_raw(&bob, &home, &["forge-comment", "@"]);
     assert!(fc_out.status.success(), "forge-comment failed: {}", String::from_utf8_lossy(&fc_out.stderr));
     let fc = String::from_utf8_lossy(&fc_out.stdout).trim().to_owned();
-    assert!(fc.starts_with("<!-- bolt:v1 commit="));
+    assert!(fc.starts_with("<!-- bolt:v2 commit=b3:"));
     let vfc_ok = run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", "@", "--text", &format!("PR body\n\n{fc}\n")]);
     assert!(vfc_ok.status.success(), "verify-forge-comment failed: {}", String::from_utf8_lossy(&vfc_ok.stderr));
 
@@ -904,7 +1010,7 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     let ph_out = run_jj_bolt_raw(&bob, &home, &["patch-headers", "@"]);
     assert!(ph_out.status.success());
     let ph = String::from_utf8_lossy(&ph_out.stdout).into_owned();
-    assert!(ph.contains("X-Bolt-Version: 1\n"));
+    assert!(ph.contains("X-Bolt-Version: 2\n"));
     let mbox = format!("From: Bob <bob@example.com>\nSubject: [PATCH] squash\n{ph}\nBody line\n");
     let mut vph = Command::new(jj_bolt_bin())
         .args(["verify-patch-headers", "@"])
@@ -939,6 +1045,10 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     assert!(rm_out.status.success());
     let rm_s = String::from_utf8_lossy(&rm_out.stdout);
     assert!(rm_s.contains("dev.servil.blake3.git-commit="));
+    // The b3 keys carry the same ID `jj-bolt id` prints, next to the legacy H1 keys.
+    assert!(rm_s.contains(&format!("--annotation dev.servil.b3.git-commit=b3:{at_id}\n")), "release-meta must carry the H3 ID:\n{rm_s}");
+    assert!(rm_s.contains(&format!("\"bolt_commit_b3\": \"b3:{at_id}\"")), "release-meta must carry the H3 ID:\n{rm_s}");
+    assert!(rm_s.contains(&format!("git-commit-b3 = \"b3:{at_id}\"\n")), "release-meta must carry the H3 ID:\n{rm_s}");
     assert!(rm_s.contains("[package.metadata.bolt]"));
     assert!(rm_s.contains("[tool.bolt]"));
 
@@ -1278,6 +1388,10 @@ fn audit_pin_enforcement_on_cli_and_push_and_shallow_tree_only() {
     run_jj(&root, &home, &["git", "clone", "--colocate", "--depth", "1", &file_up, sh.to_str().unwrap()]);
     let v_tree = run_jj_bolt_raw(&sh, &home, &["verify-forge-comment", "main@origin", "--tree-only", "--text", &good_fc]);
     assert!(v_tree.status.success(), "--tree-only must verify tree digest on shallow clone: stderr={}", String::from_utf8_lossy(&v_tree.stderr));
+    // Full v2 verification needs the parent's history, so it fails closed at the shallow boundary.
+    let v_full = run_jj_bolt_raw(&sh, &home, &["verify-forge-comment", "main@origin", "--text", &good_fc]);
+    assert!(!v_full.status.success(), "full verification must fail closed on a shallow clone");
+    assert!(String::from_utf8_lossy(&v_full.stderr).contains("shallow boundary"), "{}", String::from_utf8_lossy(&v_full.stderr));
 
     // 3. A correct `+b3-` pin is accepted by `release-meta` and published by `git push`.
     let main_id = String::from_utf8_lossy(&run_jj(&ws, &home, &["bolt", "id", "main@origin"]).stdout).trim().to_owned();

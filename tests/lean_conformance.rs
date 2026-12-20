@@ -5,7 +5,6 @@
 
 include!("../tools/require_nextest.rs");
 
-use git_bolt::hex::to_hex;
 use jj_bolt::boundaries::{parse_forge_comment, parse_patch_headers};
 use std::fs;
 
@@ -33,8 +32,10 @@ fn unescape(s: &str) -> Vec<u8> {
 }
 
 fn format_expected_prov(p: &jj_bolt::boundaries::ExpectedProvenance) -> String {
-    let ps = if p.parent_b3s.is_empty() { "-".to_owned() } else { p.parent_b3s.iter().map(|d| to_hex(d)).collect::<Vec<_>>().join(",") };
-    format!("OK {} {} {ps}", to_hex(&p.commit_b3), to_hex(&p.tree_b3))
+    // Digests in the parsed version's display form: 64-hex for v1, `b3:<52-crockford>` for v2.
+    let v = p.version;
+    let ps = if p.parent_b3s.is_empty() { "-".to_owned() } else { p.parent_b3s.iter().map(|d| v.display(d)).collect::<Vec<_>>().join(",") };
+    format!("OK {} {} {ps}", v.display(&p.commit_b3), v.display(&p.tree_b3))
 }
 
 #[test]
@@ -70,6 +71,6 @@ fn lean_model_boundaries_match_rust() {
             patch_cases += 1;
         }
     }
-    assert_eq!(forge_cases, 13, "expected all 13 Lean L3 forge comment cases");
-    assert_eq!(patch_cases, 12, "expected all 12 Lean L3 patch header cases");
+    assert_eq!(forge_cases, 25, "expected all 25 Lean L3 forge comment cases");
+    assert_eq!(patch_cases, 22, "expected all 22 Lean L3 patch header cases");
 }
