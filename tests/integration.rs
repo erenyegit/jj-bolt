@@ -1027,7 +1027,7 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
     run_git(&up, &home, &["update-ref", "-d", "refs/heads/evil2"]);
 
     // 4. Colocated repo: test F4 (2-parent merge with 2 unpushed parents), M6 (local tag + bookmark),
-    // F7 & M7 (`--expect` + bookmark `+blake3-` pin), M8 (`policy --missing error` + `fsck`), M9 (`JJ_WORKSPACE_ROOT`).
+    // F7 & M7 (`--expect` + bookmark `+b3-` / legacy `+blake3-` pin), M8 (`policy --missing error` + `fsck`), M9 (`JJ_WORKSPACE_ROOT`).
     let col = root.join("col");
     run_jj(&root, &home, &["git", "clone", "--colocate", up.to_str().unwrap(), col.to_str().unwrap()]);
 
