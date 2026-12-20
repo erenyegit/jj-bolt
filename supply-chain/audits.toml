@@ -99,3 +99,15 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 delta = "2.0.0 -> 4.0.0"
 notes = "First-party Servil Software Factory release v4.0.0+blake3-fbe780fa1040bc7bee333c4faf8864e51cc048f017c16a5495d1aaefb47bec67 (commit 47133e94; 4-builder reproducible .crate SHA-256 33d6454c95b966dbf0619d3e6b583f0bf6b5ce73e7b22dd85d2c807bb052d1be, BLAKE3 c487a28a424864b9182a11f0f0534d5a0f7d72a7af5301646a131d57102b142): bolt-links blake3-v3 observations, honest exit-code taxonomy (0/1/2/3/4) & automatic raw evidence capture, doctor --repair [--set-aside-conflicts], retired 1.x SHA-1-only wrappers, #![forbid(unsafe_code)], sole runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, 236/236 nextest, 101/101 planted-fault controls, Lean 4 Links.lean + Frontier.lean proofs, pre-v4 Simplicity Pass (#193), and published Wayback-archived pre-registered 3-family security audit (audits/v4.0.0/REPORT.md, 27/27 runs, 0 Critical)."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "4.0.0 -> 5.0.0+b3-w3rqc9att0pg63b26qy5kg1fyhew6bwtpjs69f3qz8b54y7wt7jg"
+notes = "First-party Servil Software Factory release v5.0.0+b3-4m2mcjkcrk169vkjkcy2m3n0fx6n8pj6xvy2bvhwjtmz6b4q33v0 (commit 7b740681; 4-builder reproducible .crate SHA-256 3c242072dc44bda3f05cf97e6d6668fc501d06d89ffd54b558f9b1d841fd8831, BLAKE3 9708a2a6cf12e942b6cf6c27ccf657a96f40e8393f647f5e4b888597922fb63c): unified 52-char Crockford Base32 H3 identity, pure-binary 256-way sharded Notebook, refs/bolt/index v2 commit lookup index, multi-worker pipelined cold walk, #![forbid(unsafe_code)], sole runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, 267/267 nextest, 117/117 planted-fault controls, Lean 4 proofs, un-handcuffed 3-family Simplicity Audit (b1b1bfc), and published Wayback-archived pre-registered 3-family security audit (audits/v5.0.0/REPORT.md, 33/33 final runs, 0 Critical)."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "5.0.0+b3-w3rqc9att0pg63b26qy5kg1fyhew6bwtpjs69f3qz8b54y7wt7jg -> 5.1.0+b3-axsb5fpysv9bvxnpdp6c336bgcdjeh4gxhrv2vwksy1hggnf1n0g"
+notes = "First-party Servil Software Factory release v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40 (commit 009f5d00; 5-builder reproducible .crate SHA-256 4e4faf2a524e7c4523040e08cb2dfbac178d73e37643e97692f74e733292edcc, BLAKE3 2647e246646ebfe902d8b2c74aa64b02ccebaf92f879b4d40de1bdf38faa0077): single-file append-only Notebook write-ahead log (wal.nb, 1 fdatasync/commit), orphan .bolt.tmp.* sweep, git bolt notebook compact, global bolt.ignorePaths, #![forbid(unsafe_code)], sole runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, 278/278 nextest, 122/122 planted-fault controls, post-remediation Rule 2 review, and published Wayback-archived pre-registered 3-family security audit (audits/v5.1.0/REPORT.md, 9/9 runs, 0 Critical)."
