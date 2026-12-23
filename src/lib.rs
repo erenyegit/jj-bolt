@@ -12,6 +12,7 @@
 //!   headers (`X-Bolt-*`), digest-bound tags, OCI container annotations,
 //!   in-toto/SLSA `DigestSet`s, Cargo `[package.metadata.bolt]`, and Python
 //!   `pyproject.toml` `[tool.bolt]`.
+//! - `refs`: what a ref leads to, and what its name and its tag objects state about it.
 //! - [`cli`]: `jj-bolt` user CLI (`enable`, `disable`, `fsck`, `check`, `id`,
 //!   `log`, `coverage`, `policy`, `forge-comment`, `verify-forge-comment`,
 //!   `patch-headers`, `verify-patch-headers`, `tag-name`, `release-meta`,
@@ -19,6 +20,7 @@
 
 pub mod boundaries;
 pub mod cli;
+mod refs;
 pub mod shim;
 pub mod state;
 

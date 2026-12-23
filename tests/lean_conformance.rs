@@ -71,6 +71,6 @@ fn lean_model_boundaries_match_rust() {
             patch_cases += 1;
         }
     }
-    assert_eq!(forge_cases, 25, "expected all 25 Lean L3 forge comment cases");
-    assert_eq!(patch_cases, 22, "expected all 22 Lean L3 patch header cases");
+    assert_eq!(forge_cases, 27, "expected all 27 Lean L3 forge comment cases");
+    assert_eq!(patch_cases, 23, "expected all 23 Lean L3 patch header cases");
 }

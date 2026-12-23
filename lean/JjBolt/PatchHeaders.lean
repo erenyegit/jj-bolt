@@ -50,11 +50,11 @@ def crockfordAlphabet : List Char := "0123456789abcdefghjkmnpqrstvwxyz".toList
 
 def isCrockfordChar (c : Char) : Bool := crockfordAlphabet.contains c
 
-/-- `b3:` + 52 lowercase Crockford Base32 characters ending in `0` or `g`
+/-- `b3:` + 52 lowercase Crockford Base32 characters ending in `1` or `h`
     (same rule as `JjBolt.ForgeComment.isValidB3Chars`). -/
 def isValidB3Chars : List Char → Bool
   | 'b' :: '3' :: ':' :: rest =>
-    rest.length == 52 && rest.all isCrockfordChar && (rest.getLast? == some '0' || rest.getLast? == some 'g')
+    rest.length == 52 && rest.all isCrockfordChar && (rest.getLast? == some '1' || rest.getLast? == some 'h')
   | _ => false
 
 def isValidB3 (s : String) : Bool := isValidB3Chars s.toList

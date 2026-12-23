@@ -4,9 +4,9 @@ import JjBolt.PatchHeaders
 /-!
 # L3 Differential Conformance Vectors (`jj-bolt`)
 
-Generates `lean/test-vectors.txt`: 47 differential conformance cases
-(25 Markdown `<!-- bolt:v1 ... -->` / `<!-- bolt:v2 ... -->` forge comment
-cases + 22 UTF-8 RFC 5322 `X-Bolt-*` email patch header cases). The Rust test `tests/lean_conformance.rs`
+Generates `lean/test-vectors.txt`: 50 differential conformance cases
+(27 Markdown `<!-- bolt:v1 ... -->` / `<!-- bolt:v2 ... -->` forge comment
+cases + 23 UTF-8 RFC 5322 `X-Bolt-*` email patch header cases). The Rust test `tests/lean_conformance.rs`
 runs shipped `parse_forge_comment` and `parse_patch_headers` on each case and
 requires exact parity with the Lean models; Linux CI regenerates the golden
 file and diffs it so the proved models cannot drift from shipped Rust.
@@ -21,11 +21,11 @@ def tHex : String := "2222222222222222222222222222222222222222222222222222222222
 def pHex1 : String := "3333333333333333333333333333333333333333333333333333333333333333"
 def pHex2 : String := "4444444444444444444444444444444444444444444444444444444444444444"
 
--- The same digests in git-bolt 5's `b3:` display form (52 lowercase Crockford Base32).
-def cB3 : String := "b3:248h248h248h248h248h248h248h248h248h248h248h248h248g"
-def tB3 : String := "b3:48h248h248h248h248h248h248h248h248h248h248h248h248h0"
-def pB31 : String := "b3:6csk6csk6csk6csk6csk6csk6csk6csk6csk6csk6csk6csk6csg"
-def pB32 : String := "b3:8h248h248h248h248h248h248h248h248h248h248h248h248h20"
+-- The same digests in git-bolt 6's `b3:` display form (52 lowercase Crockford Base32).
+def cB3 : String := "b3:248h248h248h248h248h248h248h248h248h248h248h248h248h"
+def tB3 : String := "b3:48h248h248h248h248h248h248h248h248h248h248h248h248h1"
+def pB31 : String := "b3:6csk6csk6csk6csk6csk6csk6csk6csk6csk6csk6csk6csk6csh"
+def pB32 : String := "b3:8h248h248h248h248h248h248h248h248h248h248h248h248h21"
 
 def esc (s : String) : String :=
   "\"" ++ (((((s.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n").replace "\r" "\\r").replace "\t" "\\t").replace "\x0b" "\\v" ++ "\""
@@ -79,15 +79,19 @@ def forgeCases : List ForgeCase := [
   ⟨"v1_b3_digest_rejected",
     "<!-- bolt:v1 commit=" ++ cB3 ++ " tree=" ++ tHex ++ " parents=none -->"⟩,
   ⟨"v2_uppercase_rejected",
-    "<!-- bolt:v2 commit=b3:248H248H248H248H248H248H248H248H248H248H248H248H248G tree=" ++ tB3 ++ " parents=none -->"⟩,
-  ⟨"v2_noncanonical_tail_rejected",
-    "<!-- bolt:v2 commit=b3:248h248h248h248h248h248h248h248h248h248h248h248h2481 tree=" ++ tB3 ++ " parents=none -->"⟩,
+    "<!-- bolt:v2 commit=b3:248H248H248H248H248H248H248H248H248H248H248H248H248H tree=" ++ tB3 ++ " parents=none -->"⟩,
+  ⟨"v2_other_tail_rejected",
+    "<!-- bolt:v2 commit=b3:248h248h248h248h248h248h248h248h248h248h248h248h2482 tree=" ++ tB3 ++ " parents=none -->"⟩,
+  ⟨"v2_git_bolt_5_commit_rejected",
+    "<!-- bolt:v2 commit=b3:248h248h248h248h248h248h248h248h248h248h248h248h248g tree=" ++ tB3 ++ " parents=none -->"⟩,
+  ⟨"v2_git_bolt_5_parent_rejected",
+    "<!-- bolt:v2 commit=" ++ cB3 ++ " tree=" ++ tB3 ++ " parents=" ++ pB31 ++ ",b3:8h248h248h248h248h248h248h248h248h248h248h248h248h20 -->"⟩,
   ⟨"v2_missing_b3_prefix_rejected",
-    "<!-- bolt:v2 commit=248h248h248h248h248h248h248h248h248h248h248h248h248g tree=" ++ tB3 ++ " parents=none -->"⟩,
+    "<!-- bolt:v2 commit=248h248h248h248h248h248h248h248h248h248h248h248h248h tree=" ++ tB3 ++ " parents=none -->"⟩,
   ⟨"v2_short_digest_rejected",
-    "<!-- bolt:v2 commit=b3:248h248h248h248h248h248h248h248h248h248h248h248h24g tree=" ++ tB3 ++ " parents=none -->"⟩,
+    "<!-- bolt:v2 commit=b3:248h248h248h248h248h248h248h248h248h248h248h248h24h tree=" ++ tB3 ++ " parents=none -->"⟩,
   ⟨"v2_non_crockford_char_rejected",
-    "<!-- bolt:v2 commit=b3:u48h248h248h248h248h248h248h248h248h248h248h248h248g tree=" ++ tB3 ++ " parents=none -->"⟩
+    "<!-- bolt:v2 commit=b3:u48h248h248h248h248h248h248h248h248h248h248h248h248h tree=" ++ tB3 ++ " parents=none -->"⟩
 ]
 
 def emitForge (c : ForgeCase) : String :=
@@ -150,10 +154,12 @@ def patchCases : List PatchCase := [
     "X-Bolt-Version: 2\nX-Bolt-Commit: " ++ cB3 ++ "\nX-Bolt-Tree: " ++ tB3 ++ "\nX-Bolt-Parent: blake3 " ++ pHex1 ++ "\n\n"⟩,
   ⟨"conflicting_versions_rejected",
     "X-Bolt-Version: 1\nX-Bolt-Version: 2\nX-Bolt-Commit: " ++ cB3 ++ "\nX-Bolt-Tree: " ++ tB3 ++ "\n\n"⟩,
-  ⟨"v2_noncanonical_tail_rejected",
-    "X-Bolt-Version: 2\nX-Bolt-Commit: b3:248h248h248h248h248h248h248h248h248h248h248h248h2481\nX-Bolt-Tree: " ++ tB3 ++ "\n\n"⟩,
+  ⟨"v2_git_bolt_5_tree_rejected",
+    "X-Bolt-Version: 2\nX-Bolt-Commit: " ++ cB3 ++ "\nX-Bolt-Tree: b3:48h248h248h248h248h248h248h248h248h248h248h248h248h0\n\n"⟩,
+  ⟨"v2_other_tail_rejected",
+    "X-Bolt-Version: 2\nX-Bolt-Commit: b3:248h248h248h248h248h248h248h248h248h248h248h248h2482\nX-Bolt-Tree: " ++ tB3 ++ "\n\n"⟩,
   ⟨"v2_bare_crockford_rejected",
-    "X-Bolt-Version: 2\nX-Bolt-Commit: 248h248h248h248h248h248h248h248h248h248h248h248h248g\nX-Bolt-Tree: " ++ tB3 ++ "\n\n"⟩
+    "X-Bolt-Version: 2\nX-Bolt-Commit: 248h248h248h248h248h248h248h248h248h248h248h248h248h\nX-Bolt-Tree: " ++ tB3 ++ "\n\n"⟩
 ]
 
 def emitPatch (c : PatchCase) : String :=

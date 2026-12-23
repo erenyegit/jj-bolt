@@ -5,20 +5,18 @@
 
 use crate::VERSION;
 use crate::boundaries::{
-    BoundaryVersion, check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta,
-    parse_forge_comment, parse_patch_headers_bytes, upsert_forge_comment, verify_provenance, verify_provenance_h3, verify_tree_provenance,
-    verify_tree_provenance_h3,
+    BoundaryVersion, ExpectedProvenance, VerifiedProvenance, check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment,
+    format_patch_headers, format_release_meta, parse_forge_comment, parse_patch_headers_bytes, upsert_forge_comment, verify_provenance, verify_tree_provenance,
 };
-use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
-use git_bolt::canonical::{ContextKeys, H3Digest, sanitize_for_tty};
-use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit_oid, verify_commit_chain_in_session_oid};
-use git_bolt::chain::{compute_commit_tree_v3_oid, verify_commit_v3_oid};
+use crate::refs::{MissingPolicy, Peeled, enforce_missing_policy};
+use git_bolt::chain::{ChainErrorKind, Stamp, Verifier};
+use git_bolt::digest::{self, B3Digest, Digest};
 use git_bolt::git::{GitOid, GitRepo};
-use git_bolt::hex::{CommitDigestPin, agree, decode_lower_hex, extract_digest_pin_from_refname, to_hex};
-use git_bolt::hooks::{format_inspection_human, inspect_revision_links, read_bounded_stdin, set_missing_policy};
+use git_bolt::hooks::{check_revision, describe};
+use git_bolt::text::sanitize_for_tty;
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -60,7 +58,7 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     }
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("jj-bolt {VERSION} (pre-1.0 experimental; wire-compatible with git-bolt 5.x / git-bolt-blake3-v3)");
+            println!("jj-bolt {VERSION} (pre-1.0 experimental; wire-compatible with git-bolt 6.x / b31)");
             Ok(0)
         }
         "enable" => cmd_enable(&args[1..]),
@@ -444,126 +442,52 @@ fn is_local_jj_ref(is_bare: bool, refname: &str) -> bool {
         || (!is_bare && (refname == "HEAD" || refname == "refs/stash" || refname.starts_with("refs/heads/") || refname.starts_with("refs/notes/")))
 }
 
-/// Shared verified-ref scan for `fsck` and `coverage`, reusing one `VerifySession`.
+fn is_bare(repo: &GitRepo) -> Result<bool, String> {
+    let out = repo.run_output(["rev-parse", "--is-bare-repository"])?;
+    match out.stdout.trim_ascii_end() {
+        b"true" if out.status.success() => Ok(true),
+        b"false" if out.status.success() => Ok(false),
+        _ => Err(format!("git rev-parse --is-bare-repository failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
+/// Shared verified-ref scan for `fsck` and `coverage`: one `Verifier` for all refs, so that no commit is hashed twice.
 fn walk_verified_refs(
     repo: &mut GitRepo,
     skip_jj_keep: bool,
     enforce_pins: bool,
-    mut visit: impl FnMut(&str, bool, bool) -> Result<(), String>,
+    mut visit: impl FnMut(&Peeled, Stamp) -> Result<(), String>,
 ) -> Result<(), String> {
-    let ctx = ContextKeys::new();
-    let refs = repo.for_each_ref_oid(None)?;
-    let mut session = VerifySession::new(true);
-    for (refname, oid) in &refs {
-        if skip_jj_keep && refname.starts_with("refs/jj/keep/") {
-            continue;
+    let peel = if enforce_pins { Peeled::new } else { Peeled::without_statements };
+    let mut peeled = Vec::new();
+    for (refname, oid) in repo.refs(None)? {
+        if !(skip_jj_keep && refname.starts_with("refs/jj/keep/")) {
+            peeled.push(peel(repo, &refname, &oid)?);
         }
-        if enforce_pins {
-            let pin = extract_digest_pin_from_refname(refname)?;
-            if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, MissingPolicy::Ignore, &mut session).map_err(|e| e.to_string())? {
-                visit(refname, carries, pin.is_some())?;
-            }
-        } else {
-            let commit_oid = match peel_to_commit_oid(repo, oid) {
-                Ok(c) => c,
-                Err(e) if e.kind == ChainErrorKind::NotACommit => continue,
-                Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
-            };
-            let rep = verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, false, &mut session)
-                .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-            visit(refname, rep.tip_carries_lines(), false)?;
+    }
+    let mut verifier = Verifier::new(repo, true);
+    for peeled in &peeled {
+        if let Some(verified) = peeled.verify(&mut verifier)? {
+            visit(peeled, verified.stamp)?;
         }
     }
     Ok(())
 }
 
-fn load_verified_provenance(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
-    let pin = extract_pin_from_jj_rev_arg(rev)?;
+/// Provenance in the digest family of `version`: full, or only the tree (no parent walk). Enforces an
+/// optional `+b3-` or legacy `+blake3-` pin carried in the revision argument, and since such a pin is
+/// about the whole history, the provenance is a full one then.
+fn load_provenance(rev: &str, version: BoundaryVersion, tree_only: bool) -> Result<VerifiedProvenance, String> {
+    let pinned = extract_pin_from_jj_rev_arg(rev)?;
     let resolved = Jj::resolve_rev(rev)?;
-    let git_root = Jj::git_root()?;
-    let mut repo = GitRepo::open(Some(&git_root))?;
-    let p = verify_provenance(&mut repo, &resolved)?;
-    match pin {
-        Some(CommitDigestPin::LegacyH1(expected)) if p.commit_b3 != expected => {
-            return Err(format!(
-                "BLAKE3 refname pin mismatch for {}: expected blake3:{}, got blake3:{}",
-                sanitize_for_tty(rev),
-                to_hex(&expected),
-                to_hex(&p.commit_b3)
-            ));
-        }
-        Some(CommitDigestPin::H3(expected)) => {
-            let actual = verify_commit_v3_oid(&mut repo, &ContextKeys::new(), &p.commit_oid).map_err(|e| e.message)?;
-            if actual != expected {
-                return Err(format!(
-                    "BLAKE3 refname pin mismatch for {}: expected b3:{}, got b3:{}",
-                    sanitize_for_tty(rev),
-                    expected.to_crockford(),
-                    actual.to_crockford()
-                ));
-            }
-        }
-        _ => {}
+    let mut repo = GitRepo::open(Some(&Jj::git_root()?))?;
+    if let Some(tag) = named_tag(&mut repo, rev, &resolved)? {
+        tag.check(&mut Verifier::new(&mut repo, true), if tree_only { digest::Scope::Tree } else { digest::Scope::Commit })?;
     }
-    Ok(p)
-}
-
-fn load_verified_tree_provenance(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
-    if extract_pin_from_jj_rev_arg(rev)?.is_some() {
-        return load_verified_provenance(rev);
-    }
-    let resolved = Jj::resolve_rev(rev)?;
-    let git_root = Jj::git_root()?;
-    let mut repo = GitRepo::open(Some(&git_root))?;
-    verify_tree_provenance(&mut repo, &resolved)
-}
-
-/// Full `bolt:v2` provenance (H3 commit, tree and parent IDs), enforcing an
-/// optional `+b3-` or legacy `+blake3-` pin carried in the revision argument.
-fn load_verified_provenance_h3(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
-    let pin = extract_pin_from_jj_rev_arg(rev)?;
-    let resolved = Jj::resolve_rev(rev)?;
-    let git_root = Jj::git_root()?;
-    let mut repo = GitRepo::open(Some(&git_root))?;
-    if let Some(CommitDigestPin::LegacyH1(expected)) = pin {
-        let legacy = verify_provenance(&mut repo, &resolved)?;
-        if legacy.commit_b3 != expected {
-            return Err(format!(
-                "BLAKE3 refname pin mismatch for {}: expected blake3:{}, got blake3:{}",
-                sanitize_for_tty(rev),
-                to_hex(&expected),
-                to_hex(&legacy.commit_b3)
-            ));
-        }
-    }
-    let p = verify_provenance_h3(&mut repo, &resolved)?;
-    if let Some(CommitDigestPin::H3(expected)) = pin
-        && *expected.as_bytes() != p.commit_b3
-    {
-        return Err(format!(
-            "BLAKE3 refname pin mismatch for {}: expected b3:{}, got {}",
-            sanitize_for_tty(rev),
-            expected.to_crockford(),
-            BoundaryVersion::V2.display(&p.commit_b3)
-        ));
-    }
-    Ok(p)
-}
-
-/// Provenance in the digest family a parsed boundary value uses: full, or
-/// tree-only (no parent walk) unless the revision carries a digest pin.
-fn load_boundary_provenance(rev: &str, version: BoundaryVersion, tree_only: bool) -> Result<crate::boundaries::VerifiedProvenance, String> {
-    let pinned = extract_pin_from_jj_rev_arg(rev)?.is_some();
-    match (version, tree_only && !pinned) {
-        (BoundaryVersion::V1, false) => load_verified_provenance(rev),
-        (BoundaryVersion::V1, true) => load_verified_tree_provenance(rev),
-        (BoundaryVersion::V2, false) => load_verified_provenance_h3(rev),
-        (BoundaryVersion::V2, true) => {
-            let resolved = Jj::resolve_rev(rev)?;
-            let git_root = Jj::git_root()?;
-            let mut repo = GitRepo::open(Some(&git_root))?;
-            verify_tree_provenance_h3(&mut repo, &resolved)
-        }
+    if tree_only && pinned.is_none() {
+        verify_tree_provenance(&mut repo, &resolved, version)
+    } else {
+        verify_provenance(&mut repo, &resolved, version, pinned).map_err(|e| format!("{}: {e}", sanitize_for_tty(rev)))
     }
 }
 
@@ -573,17 +497,16 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
     }
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    let is_bare = repo.is_bare;
-    let policy = load_missing_policy(&repo)?;
+    let is_bare = is_bare(&repo)?;
+    let policy = MissingPolicy::of(&repo).map_err(|e| e.to_string())?;
     let mut checked = 0usize;
     let mut carrying_tips = 0usize;
-    walk_verified_refs(&mut repo, false, true, |refname, carries, pinned| {
+    walk_verified_refs(&mut repo, false, true, |peeled, stamp| {
         checked += 1;
-        if carries {
-            carrying_tips += 1;
-        } else if !pinned
-            && !is_local_jj_ref(is_bare, refname)
-            && let Some(warning) = enforce_missing_policy(policy, refname)?
+        carrying_tips += usize::from(stamp == Stamp::Verified);
+        if !peeled.pinned
+            && !is_local_jj_ref(is_bare, &peeled.refname)
+            && let Some(warning) = enforce_missing_policy(policy, &peeled.refname, stamp)?
         {
             eprintln!("jj-bolt: warning: {warning}");
         }
@@ -602,47 +525,90 @@ fn cmd_id(args: &[String]) -> Result<i32, String> {
             other => set_optional_rev(&mut rev, other, USAGE)?,
         }
     }
-    println!("{}", load_verified_id(rev.as_deref().unwrap_or("@"))?.to_crockford());
+    println!("{}", Digest::new(load_verified_id(rev.as_deref().unwrap_or("@"))?).text());
     Ok(0)
 }
 
-/// Verified canonical (stamp-invariant `git-bolt-blake3-v3`) commit ID, the same
-/// value `git bolt id` prints, enforcing an optional `+b3-` or legacy `+blake3-`
-/// pin carried in the revision argument.
+/// Verified `b31` commit ID, the same value `git bolt id` prints, enforcing an
+/// optional `+b3-` or legacy `+blake3-` pin carried in the revision argument.
 ///
-/// H3 omits the `bolt-links` header that `jj-bolt-git` adds on push, so a local
-/// unstamped commit and the stamped commit the remote receives share one ID,
-/// while their legacy H1 digests differ.
-fn load_verified_id(rev: &str) -> Result<H3Digest, String> {
-    let pin = extract_pin_from_jj_rev_arg(rev)?;
-    let resolved = Jj::resolve_rev(rev)?;
-    let git_root = Jj::git_root()?;
-    let mut repo = GitRepo::open(Some(&git_root))?;
-    let exp_h1 = pin.and_then(CommitDigestPin::as_legacy_h1);
-    let exp_h3 = pin.and_then(CommitDigestPin::as_h3);
-    let (report, links) = inspect_revision_links(&mut repo, &resolved, exp_h1.as_ref(), exp_h3.as_ref(), false, false).map_err(|e| e.to_string())?;
-    if let Some(msg) = report.status.failure_message() {
-        return Err(msg.to_owned());
+/// It leaves out the `bolt-links` header that `jj-bolt-git` adds on push, so a local
+/// unstamped commit and the stamped commit the remote receives share one ID.
+fn load_verified_id(rev: &str) -> Result<B3Digest, String> {
+    let (id, _) = check_jj_rev(rev, Vec::new(), true)?;
+    id.ok_or_else(|| {
+        format!("{} has no ID here, because a part of its history is missing (shallow clone); `git fetch --unshallow` gets it", sanitize_for_tty(rev))
+    })
+}
+
+/// The tag, if `rev` is the name of one (`<tag>`, `<tag>@<remote>`, or a name as Git takes it) and not
+/// any other revset. What its tag objects state about the commit is lost once only the ID of that
+/// commit is left. `resolved` is what [`Jj::resolve_rev`] returned.
+fn named_tag(repo: &mut GitRepo, rev: &str, resolved: &str) -> Result<Option<Peeled>, String> {
+    let quoted = |quote| rev.contains(quote).then(|| rev.replace(quote, ""));
+    let names: Vec<String> = [Some(rev.to_owned()), quoted('"'), quoted('\'')].into_iter().flatten().collect();
+    let is_named = |refname: &str| {
+        let Some((remote, tag)) = refname.strip_prefix("refs/jj/remote-tags/").and_then(|rest| rest.split_once('/')) else {
+            return refname.strip_prefix("refs/tags/").is_some_and(|tag| names.iter().any(|name| name == tag));
+        };
+        // Without a Git repository beside it, `jj` keeps a tag only here.
+        names.iter().any(|name| name == tag || name.strip_prefix(tag).and_then(|rest| rest.strip_prefix('@')) == Some(remote))
+    };
+    let mut refs = repo.refs(Some("refs/tags"))?;
+    refs.extend(repo.refs(Some("refs/jj/remote-tags"))?);
+    refs.retain(|(refname, _)| is_named(refname));
+    // `jj` does not know the name, so Git has to.
+    if resolved == rev
+        && let Some(refname) = repo.resolve_full_refname(rev)?
+    {
+        let oid = repo.rev_parse(&refname)?;
+        refs.push((refname, oid));
     }
-    links.and_then(|l| l.digest).ok_or_else(|| "BLAKE3 commit ID unavailable: incomplete or ambiguous history".to_owned())
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    let commit = repo.rev_parse(&format!("{resolved}^{{commit}}"))?;
+    for (refname, oid) in refs {
+        // A bookmark can have the same name.
+        if Peeled::without_statements(repo, &refname, &oid)?.oid == commit {
+            return Peeled::new(repo, &refname, &oid).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Verifies the commit that `rev` leads to, and compares it with the `expected` digests and with
+/// what the name and the tag objects of `rev` state. Returns its ID and what `git bolt check` says.
+fn check_jj_rev(rev: &str, mut expected: Vec<Digest>, allow_shallow: bool) -> Result<(Option<B3Digest>, String), String> {
+    // M7: extract a `+b3-`/`+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into a raw OID.
+    let pinned = extract_pin_from_jj_rev_arg(rev)?;
+    let resolved = Jj::resolve_rev(rev)?;
+    let mut repo = GitRepo::open(Some(&Jj::git_root()?))?;
+    let start = named_tag(&mut repo, rev, &resolved)?.map_or(resolved, |tag| tag.refname);
+    // `git-bolt` compares the digest in the name of a ref itself, but for a symbolic one it takes the name that this leads to.
+    if repo.resolve_full_refname(&start)?.as_ref() != Some(&start) {
+        expected.extend(pinned);
+    }
+    // Every digest is compared with the commit, so two that differ cannot both pass.
+    let checked = check_revision(&mut repo, &start, &expected, allow_shallow).map_err(|e| e.to_string())?;
+    Ok((checked.report.verified.digest, describe(rev, &checked)))
 }
 
 /// Extract an optional `+b3-<52-crockford>` (or legacy `+blake3-<64-hex>`) pin
 /// from a `jj` bookmark/tag name (stripping trailing `@<remote>` if present, M7).
-fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<CommitDigestPin>, String> {
+fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<Digest>, String> {
     // Strip a trailing JJ `@remote` suffix (e.g., `main+b3-<52-crockford>@origin`),
     // without truncating names that contain `@` before the pin (e.g., `topic@x+b3-<52-crockford>`).
     let candidate = match rev.rsplit_once('@') {
         Some((lhs, rhs)) if !rhs.is_empty() && !rhs.contains("+b3-") && !rhs.contains("+blake3-") => lhs,
         _ => rev,
     };
-    extract_digest_pin_from_refname(candidate)
+    Digest::in_name(candidate)
 }
 
 fn cmd_check(args: &[String]) -> Result<i32, String> {
     let mut rev: Option<String> = None;
-    let mut expected_h1: Option<[u8; 32]> = None;
-    let mut expected_h3: Option<H3Digest> = None;
+    let mut expected: Vec<Digest> = Vec::new();
     let mut no_shallow = false;
     let mut i = 0usize;
     while i < args.len() {
@@ -650,17 +616,13 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
             "--expect" => {
                 i += 1;
                 let raw = args.get(i).ok_or("--expect requires a 52-char lowercase Crockford Base32 (or read-only legacy 64-hex) BLAKE3 digest")?;
-                // Same grammar as `git bolt check --expect` in git-bolt 5.
-                let legacy_hex = raw.strip_prefix("blake3:").or(if raw.len() == 64 { Some(raw.as_str()) } else { None });
-                if let Some(hex) = legacy_hex {
-                    let dig = decode_lower_hex::<32>(hex)?;
-                    expected_h1 =
-                        agree(expected_h1, Some(dig), |a, b| format!("conflicting legacy --expect digests: blake3:{} vs blake3:{}", to_hex(a), to_hex(b)))?;
-                } else {
-                    let dig = H3Digest::from_crockford(raw.strip_prefix("b3:").unwrap_or(raw))?;
-                    expected_h3 =
-                        agree(expected_h3, Some(dig), |a, b| format!("conflicting --expect digests: b3:{} vs b3:{}", a.to_crockford(), b.to_crockford()))?;
-                }
+                // Same grammar as `git bolt check --expect`: with `b3:` or `blake3:`, or only what follows that.
+                let digest = match raw.len() {
+                    _ if raw.contains(':') => raw.parse(),
+                    64 => Digest::from_hex(raw),
+                    _ => Digest::from_b3(raw),
+                };
+                expected.push(digest.map_err(|e| format!("--expect: {e}"))?);
             }
             "--no-shallow" => no_shallow = true,
             other if other.starts_with('-') => return Err(format!("unknown option for check: {other}")),
@@ -669,33 +631,11 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
     let rev_s = rev.as_deref().unwrap_or("@");
-    // M7: extract a `+b3-`/`+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into a raw OID.
-    match extract_pin_from_jj_rev_arg(rev_s)? {
-        Some(CommitDigestPin::H3(pin)) => {
-            expected_h3 = agree(Some(pin), expected_h3, |a, b| {
-                format!("conflicting BLAKE3 expectations: refname pins b3:{}, --expect requests b3:{}", a.to_crockford(), b.to_crockford())
-            })?;
-        }
-        Some(CommitDigestPin::LegacyH1(pin)) => {
-            expected_h1 = agree(Some(pin), expected_h1, |a, b| {
-                format!("conflicting BLAKE3 expectations: refname pins blake3:{}, --expect requests blake3:{}", to_hex(a), to_hex(b))
-            })?;
-        }
-        None => {}
-    }
-    let resolved = Jj::resolve_rev(rev_s)?;
-    let git_root = Jj::git_root()?;
-    let mut repo = GitRepo::open(Some(&git_root))?;
-    let (report, links) =
-        inspect_revision_links(&mut repo, &resolved, expected_h1.as_ref(), expected_h3.as_ref(), no_shallow, false).map_err(|e| e.to_string())?;
-    if let Some(msg) = report.status.failure_message() {
-        return Err(msg.to_owned());
-    }
-    println!("{}", format_inspection_human(&resolved, &report, links.as_ref()));
+    println!("{}", check_jj_rev(rev_s, expected, !no_shallow)?.1);
     Ok(0)
 }
 
-/// Display `jj` commits alongside verified invisible `bolt-tree`/`bolt-parent` status and short BLAKE3 IDs.
+/// Display `jj` commits alongside their verified invisible `bolt-links` status and short BLAKE3 IDs.
 fn cmd_log(args: &[String]) -> Result<i32, String> {
     let mut revset = "ancestors(@, 10) | bookmarks()".to_owned();
     let mut i = 0usize;
@@ -711,12 +651,11 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
     }
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    let ctx = ContextKeys::new();
 
     let tmpl = r#"commit_id ++ "\t" ++ change_id.short(8) ++ "\t" ++ bookmarks ++ "\t" ++ description.first_line() ++ "\n""#;
     let out = Jj::run(&["log", "-r", &revset, "--no-graph", "-T", tmpl])?;
 
-    let mut session = VerifySession::new(true);
+    let (object_format, mut verifier) = (repo.object_format, Verifier::new(&mut repo, true));
     let mut had_tamper = false;
     for line in out.lines() {
         let mut parts = line.splitn(4, '\t');
@@ -726,21 +665,25 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
         let chg_s = parts.next().unwrap_or("");
         let bm_s = parts.next().unwrap_or("");
         let desc_s = parts.next().unwrap_or("");
-        if cid_s.len() == repo.object_format.hex_len() && cid_s.bytes().all(|b| b == b'0') {
+        if cid_s.len() == object_format.hex_len() && cid_s.bytes().all(|b| b == b'0') {
             continue;
         }
-        let Ok(oid) = GitOid::from_hex(cid_s, repo.object_format) else {
+        let Ok(oid) = GitOid::from_hex(cid_s, object_format) else {
             continue;
         };
-        let (badge, b3_short) = match verify_commit_chain_in_session_oid(&mut repo, &ctx, &oid, None, true, &mut session) {
-            Ok(rep) => {
-                let b3 = session.links(&oid).and_then(|l| l.digest).map(|d| d.to_crockford()[..12].to_owned()).unwrap_or_else(|| "????????????".into());
-                (if rep.tip_carries_lines() { "bolt" } else { "plain" }, b3)
+        let (badge, b3_short) = match verifier.commit(&oid) {
+            Ok(verified) => {
+                let badge = match verified.stamp {
+                    Stamp::Verified => "bolt",
+                    Stamp::Partial => "part",
+                    Stamp::None | Stamp::Copied => "plain",
+                };
+                (badge, verified.digest.map_or_else(|| "????????????".to_owned(), |digest| Digest::new(digest).text()[..12].to_owned()))
             }
             Err(e) => {
                 had_tamper = true;
                 match e.kind {
-                    ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary | ChainErrorKind::StoreFailure => ("INCOM", "INCOMPLETE  ".to_owned()),
+                    ChainErrorKind::Missing | ChainErrorKind::Shallow | ChainErrorKind::Failed => ("INCOM", "INCOMPLETE  ".to_owned()),
                     _ => ("FAIL", "MISMATCH    ".to_owned()),
                 }
             }
@@ -761,18 +704,18 @@ fn cmd_coverage(args: &[String]) -> Result<i32, String> {
     }
     let git_root = Jj::git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    let policy = load_missing_policy(&repo)?;
+    let policy = MissingPolicy::of(&repo).map_err(|e| e.to_string())?;
     let mut carrying = 0usize;
     let mut plain_tips = Vec::new();
     let mut total_commit_refs = 0usize;
 
     // L7: exclude internal jj GC-keep pins from ref-tip coverage ratios.
-    walk_verified_refs(&mut repo, true, false, |refname, carries, _| {
+    walk_verified_refs(&mut repo, true, false, |peeled, stamp| {
         total_commit_refs += 1;
-        if carries {
+        if stamp == Stamp::Verified {
             carrying += 1;
         } else {
-            plain_tips.push(sanitize_for_tty(refname));
+            plain_tips.push(sanitize_for_tty(&peeled.refname));
         }
         Ok(())
     })?;
@@ -817,24 +760,27 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
     }
     let scope = scope.unwrap_or(Scope::Repo);
     let pol = missing.ok_or("usage: jj-bolt policy --missing ignore|warn|error [--local | --global]")?;
-    let parsed_pol = MissingPolicy::parse(&pol)?;
-    if scope == Scope::User {
-        set_missing_policy(true, parsed_pol.as_str())?;
-    } else {
-        let git_root = Jj::git_root()?;
-        let real_git = crate::shim::resolve_real_git()?;
-        let out = Command::new(&real_git)
-            .arg("--git-dir")
-            .arg(&git_root)
-            .args(["config", "--local", "bolt.missing", parsed_pol.as_str()])
-            .output()
-            .map_err(|e| format!("git config failed: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("git config failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+    let parsed_pol: MissingPolicy = pol.parse()?;
+    let mut cmd = Command::new(crate::shim::resolve_real_git()?);
+    if scope == Scope::Repo {
+        cmd.arg("--git-dir").arg(Jj::git_root()?);
+    }
+    let layer = if scope == Scope::User { "--global" } else { "--local" };
+    let out = cmd.args(["config", layer, "--replace-all", "bolt.missing", parsed_pol.as_str()]).output().map_err(|e| format!("git config failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git config failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
     println!("Set bolt.missing = {pol} ({}).", if scope == Scope::User { "global" } else { "repo" });
     Ok(0)
+}
+
+fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    io::stdin().take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("read stdin: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!("stdin exceeds {limit}-byte limit"));
+    }
+    Ok(bytes)
 }
 
 fn read_stdin_bounded(max_bytes: usize) -> Result<String, String> {
@@ -851,7 +797,7 @@ fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
             other => set_optional_rev(&mut rev, other, "usage: jj-bolt forge-comment [<rev>] [--upsert]")?,
         }
     }
-    let prov = load_verified_provenance_h3(rev.as_deref().unwrap_or("@"))?;
+    let prov = load_provenance(rev.as_deref().unwrap_or("@"), BoundaryVersion::V2, false)?;
     if upsert {
         let body = read_stdin_bounded(4 * 1024 * 1024)?;
         print!("{}", upsert_forge_comment(&body, &prov)?);
@@ -866,8 +812,8 @@ fn cmd_verify_boundary(
     cmd_name: &str,
     label: fn(BoundaryVersion) -> &'static str,
     allow_text_flag: bool,
-    parse: fn(&[u8]) -> Result<crate::boundaries::ExpectedProvenance, String>,
-    check: fn(&crate::boundaries::VerifiedProvenance, &crate::boundaries::ExpectedProvenance, bool) -> Result<(), String>,
+    parse: fn(&[u8]) -> Result<ExpectedProvenance, String>,
+    check: fn(&VerifiedProvenance, &ExpectedProvenance, bool) -> Result<(), String>,
 ) -> Result<i32, String> {
     let mut rev: Option<String> = None;
     let mut tree_only = false;
@@ -894,7 +840,7 @@ fn cmd_verify_boundary(
     };
     let expected = parse(&input)?;
     let rev_s = rev.as_deref().unwrap_or("@");
-    let actual = load_boundary_provenance(rev_s, expected.version, tree_only)?;
+    let actual = load_provenance(rev_s, expected.version, tree_only)?;
     check(&actual, &expected, tree_only)?;
     println!(
         "OK {} ({} {} verified: tree={})",
@@ -906,7 +852,7 @@ fn cmd_verify_boundary(
     Ok(0)
 }
 
-fn parse_forge_comment_input(bytes: &[u8]) -> Result<crate::boundaries::ExpectedProvenance, String> {
+fn parse_forge_comment_input(bytes: &[u8]) -> Result<ExpectedProvenance, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "stdin is not valid UTF-8".to_string())?;
     parse_forge_comment(text)
 }
@@ -917,7 +863,7 @@ fn cmd_verify_forge_comment(args: &[String]) -> Result<i32, String> {
 
 fn cmd_patch_headers(args: &[String]) -> Result<i32, String> {
     let rev = parse_optional_single_rev(args, "usage: jj-bolt patch-headers [<rev>]")?;
-    let prov = load_verified_provenance_h3(rev)?;
+    let prov = load_provenance(rev, BoundaryVersion::V2, false)?;
     print!("{}", format_patch_headers(&prov));
     Ok(0)
 }
@@ -950,12 +896,11 @@ fn cmd_release_meta(args: &[String]) -> Result<i32, String> {
         }
         i += 1;
     }
-    let prov = load_verified_provenance(rev.as_deref().unwrap_or("@"))?;
-    let mut repo = GitRepo::open(Some(&Jj::git_root()?))?;
-    let ctx = ContextKeys::new();
-    let commit_h3 = verify_commit_v3_oid(&mut repo, &ctx, &prov.commit_oid).map_err(|e| e.message)?;
-    let tree_h3 = compute_commit_tree_v3_oid(&mut repo, &ctx, &prov.commit_oid).map_err(|e| e.message)?;
-    print!("{}", format_release_meta(&prov, &commit_h3, &tree_h3, &fmt)?);
+    let rev_s = rev.as_deref().unwrap_or("@");
+    let current = load_provenance(rev_s, BoundaryVersion::V2, false)?;
+    // By its ID, so that both are about one commit even if `rev` moves meanwhile.
+    let legacy = load_provenance(&current.commit_oid.to_hex(), BoundaryVersion::V1, false)?;
+    print!("{}", format_release_meta(&legacy, &current, &fmt)?);
     Ok(0)
 }
 
@@ -966,13 +911,12 @@ mod tests {
     #[test]
     fn extract_pin_handles_remote_suffix_and_at_in_bookmark_name() {
         let hex = "ab".repeat(32);
-        let legacy = Some(CommitDigestPin::LegacyH1([0xabu8; 32]));
+        let legacy = Some(Digest::from_hex(&hex).unwrap());
         assert_eq!(extract_pin_from_jj_rev_arg(&format!("main+blake3-{hex}@origin")).unwrap(), legacy);
         assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}")).unwrap(), legacy);
         assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+blake3-{hex}@origin")).unwrap(), legacy);
-        let h3 = H3Digest::from_hex(&hex).unwrap();
-        let b3 = h3.to_crockford();
-        let current = Some(CommitDigestPin::H3(h3));
+        let current = Some(Digest::new([0xab; 32]));
+        let b3 = Digest::new([0xab; 32]).text();
         assert_eq!(extract_pin_from_jj_rev_arg(&format!("main+b3-{b3}@origin")).unwrap(), current);
         assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+b3-{b3}")).unwrap(), current);
         assert_eq!(extract_pin_from_jj_rev_arg(&format!("topic@x+b3-{b3}@origin")).unwrap(), current);

@@ -4,13 +4,9 @@
 //! OCI container annotations, in-toto/SLSA `DigestSet`s, Cargo
 //! `[package.metadata.bolt]`, and Python `pyproject.toml` `[tool.bolt]`.
 
-use git_bolt::base32::to_crockford_32;
-use git_bolt::canonical::{B3Digest, ContextKeys, H3Digest};
-use git_bolt::chain::{
-    CommitClassOid, DigestCache, GitlinkOidMap, compute_commit_digest_oid, compute_commit_tree_v3_oid, compute_tree_digest_oid, parse_commit_oid,
-    peel_to_commit_oid, verify_commit_chain_oid, verify_commit_v3_oid,
-};
-use git_bolt::git::{GitOid, GitRepo};
+use git_bolt::chain::{ChainErrorKind, Verifier};
+use git_bolt::digest::{B3Digest, Digest, Format, Scope};
+use git_bolt::git::{GitOid, GitRepo, parse_commit};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 
 /// Digest family a cross-boundary format carries.
@@ -19,10 +15,10 @@ pub enum BoundaryVersion {
     /// Read-only legacy `bolt:v1` / `X-Bolt-Version: 1`: historical H1 commit and
     /// parent digests and the H1 tree digest, as 64 lowercase hex characters.
     V1,
-    /// `bolt:v2` / `X-Bolt-Version: 2`: git-bolt 5's stamp-invariant H3 commit and
-    /// parent IDs and its H3 tree digest, as `b3:<52-crockford>` (the encoding of
-    /// git-bolt 5's `Bolt-Commit:` / `Bolt-Tree:` trailers). A local commit and the
-    /// copy `jj-bolt-git` stamps on push give the same values.
+    /// `bolt:v2` / `X-Bolt-Version: 2`: git-bolt 6's frozen `b31` commit, parent and
+    /// tree digests, as `b3:<52-crockford>` (the encoding of its `Bolt-Commit:` /
+    /// `Bolt-Tree:` lines). A stamp is no part of them, so a local commit and the copy
+    /// `jj-bolt-git` stamps on push give the same values.
     V2,
 }
 
@@ -35,11 +31,18 @@ impl BoundaryVersion {
         }
     }
 
+    const fn format(self) -> Format {
+        match self {
+            Self::V1 => Format::H1,
+            Self::V2 => Format::B31,
+        }
+    }
+
     /// Display a digest in this version's encoding (`<64-hex>` or `b3:<52-crockford>`).
     pub fn display(self, digest: &[u8; 32]) -> String {
         match self {
             Self::V1 => to_hex(digest),
-            Self::V2 => format!("b3:{}", to_crockford_32(digest)),
+            Self::V2 => Digest::new(*digest).to_string(),
         }
     }
 
@@ -48,8 +51,11 @@ impl BoundaryVersion {
         match self {
             Self::V1 => decode_lower_hex::<32>(s),
             Self::V2 => {
-                let c = s.strip_prefix("b3:").ok_or_else(|| format!("bolt:v2 digest {s:?} must be b3:<52-crockford>"))?;
-                Ok(*H3Digest::from_crockford(c)?.as_bytes())
+                let text = s.strip_prefix("b3:").ok_or_else(|| format!("bolt:v2 digest {s:?} must be b3:<52-crockford>"))?;
+                match Digest::from_b3(text)? {
+                    Digest { format: Format::B31, bytes } => Ok(bytes),
+                    _ => Err(format!("bolt:v2 digest {s:?} is in the format of git-bolt 5; it must be a b31 digest, which ends in 1 or h")),
+                }
             }
         }
     }
@@ -67,101 +73,46 @@ pub struct VerifiedProvenance {
     pub parent_b3s: Vec<B3Digest>,
 }
 
-/// Compute and verify a commit's tree-only BLAKE3 provenance without requiring
-/// parent commits to be present locally (for `--tree-only` checks over shallow
-/// clones or server-side squash merges). Still fails closed on `Stale` or
-/// forged `bolt-tree` headers on the commit itself.
-pub fn verify_tree_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
-    let oid = repo.rev_parse_oid(rev)?;
-    let commit_oid = peel_to_commit_oid(repo, &oid).map_err(|e| e.message)?;
-    let ctx = ContextKeys::new();
-
-    let (_, raw) = repo.read_object_oid(&commit_oid).map_err(|e| e.message)?;
-    let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
-    let empty_gitlinks = GitlinkOidMap::new();
-    let (claimed_tree, gitlinks) = match &parsed.class {
-        CommitClassOid::Carrying { expected_tree, gitlinks, .. } => (Some(*expected_tree), gitlinks),
-        CommitClassOid::Stale => return Err("commit carries stale BLAKE3 headers".into()),
-        CommitClassOid::Plain | CommitClassOid::Unsupported => (None, &empty_gitlinks),
-    };
-    let mut cache = DigestCache::memory_only();
-    let tree_b3 = compute_tree_digest_oid(repo, &ctx, &parsed.tree, gitlinks, &mut cache).map_err(|e| e.message)?;
-    if let Some(claimed) = claimed_tree
-        && claimed != tree_b3
-    {
-        return Err(format!("bolt-tree header mismatch: header claims {}, computed {}", to_hex(&claimed), to_hex(&tree_b3)));
-    }
-    Ok(VerifiedProvenance { commit_oid, version: BoundaryVersion::V1, commit_b3: [0u8; 32], tree_b3, parent_b3s: Vec::new() })
+/// Follow a revision to its commit, with the parents of that.
+fn commit_and_parents(repo: &mut GitRepo, rev: &str) -> Result<(GitOid, Vec<GitOid>), String> {
+    let commit_oid = repo.rev_parse(&format!("{rev}^{{commit}}"))?;
+    let (_, raw) = repo.read_object(&commit_oid)?;
+    let (_, parents) = parse_commit(&raw, repo.object_format)?;
+    Ok((commit_oid, parents))
 }
 
-/// Compute and verify a commit's full BLAKE3 provenance (commit, tree, and parents).
-pub fn verify_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
-    let oid = repo.rev_parse_oid(rev)?;
-    let commit_oid = peel_to_commit_oid(repo, &oid).map_err(|e| e.message)?;
-    let ctx = ContextKeys::new();
-
-    // Fail-closed verification of the commit and its entire reachable carrying chain.
-    let rep = verify_commit_chain_oid(repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
-    let commit_b3 = rep.digest.ok_or_else(|| "missing verified commit BLAKE3 digest".to_string())?;
-
-    let (_, raw) = repo.read_object_oid(&commit_oid).map_err(|e| e.message)?;
-    let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
-    let empty_gitlinks = GitlinkOidMap::new();
-    let gitlinks = match &parsed.class {
-        CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
-        CommitClassOid::Plain | CommitClassOid::Stale | CommitClassOid::Unsupported => &empty_gitlinks,
-    };
-    let mut cache = DigestCache::memory_only();
-    let tree_b3 = compute_tree_digest_oid(repo, &ctx, &parsed.tree, gitlinks, &mut cache).map_err(|e| e.message)?;
-    let mut parent_b3s = Vec::with_capacity(parsed.parents.len());
-    for p in &parsed.parents {
-        let pd = compute_commit_digest_oid(repo, &ctx, p, &mut cache).map_err(|e| e.message)?;
-        parent_b3s.push(pd);
-    }
-
-    Ok(VerifiedProvenance { commit_oid, version: BoundaryVersion::V1, commit_b3, tree_b3, parent_b3s })
+/// Measure only a commit's tree digest. This needs no parent commits (it works on
+/// `--depth 1` clones and squash merges), and so it does not look at a `b31` stamp,
+/// like `git bolt id --tree`. A V1 tree digest still fails closed on a wrong
+/// `bolt-tree` header.
+pub fn verify_tree_provenance(repo: &mut GitRepo, rev: &str, version: BoundaryVersion) -> Result<VerifiedProvenance, String> {
+    let (commit_oid, _) = commit_and_parents(repo, rev)?;
+    let tree_b3 = Verifier::new(repo, true).digest(&commit_oid, Scope::Tree, version.format()).map_err(|e| e.message)?;
+    Ok(VerifiedProvenance { commit_oid, version, commit_b3: [0u8; 32], tree_b3, parent_b3s: Vec::new() })
 }
 
-/// Tree-only `bolt:v2` provenance: runs the tree-only checks of
-/// [`verify_tree_provenance`] first, so stale or mismatching legacy
-/// `bolt-tree` headers on the commit itself still fail closed, then measures
-/// git-bolt 5's H3 tree digest, the value `git bolt id --tree` prints. Like
-/// that command, it does not check a `bolt-links` tree claim. Needs no parent
-/// commits (works on `--depth 1` clones and squash merges).
-pub fn verify_tree_provenance_h3(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
-    let legacy = verify_tree_provenance(repo, rev)?;
-    let tree = compute_commit_tree_v3_oid(repo, &ContextKeys::new(), &legacy.commit_oid).map_err(|e| e.message)?;
-    Ok(VerifiedProvenance {
-        commit_oid: legacy.commit_oid,
-        version: BoundaryVersion::V2,
-        commit_b3: [0u8; 32],
-        tree_b3: *tree.as_bytes(),
-        parent_b3s: Vec::new(),
-    })
-}
-
-/// Full `bolt:v2` provenance: the H3 commit ID and each parent's H3 ID (each
-/// verified over its full history, failing closed at a shallow boundary) and
-/// the H3 tree digest.
-pub fn verify_provenance_h3(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
-    let oid = repo.rev_parse_oid(rev)?;
-    let commit_oid = peel_to_commit_oid(repo, &oid).map_err(|e| e.message)?;
-    let ctx = ContextKeys::new();
-
-    let commit = verify_commit_v3_oid(repo, &ctx, &commit_oid).map_err(|e| e.message)?;
-    let tree = compute_commit_tree_v3_oid(repo, &ctx, &commit_oid).map_err(|e| e.message)?;
-    let (_, raw) = repo.read_object_oid(&commit_oid).map_err(|e| e.message)?;
-    let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
-    let mut parent_b3s = Vec::with_capacity(parsed.parents.len());
-    for p in &parsed.parents {
-        parent_b3s.push(*verify_commit_v3_oid(repo, &ctx, p).map_err(|e| e.message)?.as_bytes());
+/// Measure a commit's full BLAKE3 provenance (commit, tree, and parents) after
+/// verifying the commit with its whole history. Fails closed on a wrong stamp, at a
+/// shallow boundary, and if the commit does not have the `pinned` digest.
+pub fn verify_provenance(repo: &mut GitRepo, rev: &str, version: BoundaryVersion, pinned: Option<Digest>) -> Result<VerifiedProvenance, String> {
+    let (commit_oid, parents) = commit_and_parents(repo, rev)?;
+    let mut verifier = Verifier::new(repo, true);
+    verifier.commit(&commit_oid).map_err(|e| e.message)?;
+    if let Some(pinned) = pinned {
+        verifier.check(&commit_oid, Scope::Commit, pinned).map_err(|e| match e.kind {
+            ChainErrorKind::Mismatch => format!("BLAKE3 refname pin mismatch: {}", e.message),
+            _ => e.message,
+        })?;
     }
-
-    Ok(VerifiedProvenance { commit_oid, version: BoundaryVersion::V2, commit_b3: *commit.as_bytes(), tree_b3: *tree.as_bytes(), parent_b3s })
+    let mut digest = |oid: &GitOid, scope| verifier.digest(oid, scope, version.format()).map_err(|e| e.message);
+    let commit_b3 = digest(&commit_oid, Scope::Commit)?;
+    let tree_b3 = digest(&commit_oid, Scope::Tree)?;
+    let parent_b3s = parents.iter().map(|parent| digest(parent, Scope::Commit)).collect::<Result<_, _>>()?;
+    Ok(VerifiedProvenance { commit_oid, version, commit_b3, tree_b3, parent_b3s })
 }
 
 /// Format an invisible Markdown HTML comment for GitHub/GitLab/Forgejo PR descriptions
-/// (`<!-- bolt:v2 ... -->` for H3 provenance, `<!-- bolt:v1 ... -->` for legacy H1).
+/// (`<!-- bolt:v2 ... -->` for V2 provenance, `<!-- bolt:v1 ... -->` for legacy H1).
 /// Survives rendered Markdown invisibly AND lets downstream verifiers check even a
 /// server-side GitHub Squash & Merge commit's tree via `--tree-only`.
 pub fn format_forge_comment(p: &VerifiedProvenance) -> String {
@@ -348,7 +299,7 @@ fn push_folded_digest_header(out: &mut String, name: &str, digest: &B3Digest) {
 
 /// Format RFC 5322 email headers (`X-Bolt-*`) for `git format-patch` / mailing-list patches.
 /// Silently ignored by `git am` and mailers; preserved in mailing-list archives.
-/// H3 provenance gives `X-Bolt-Version: 2` with `b3:<52-crockford>` values (at most
+/// V2 provenance gives `X-Bolt-Version: 2` with `b3:<52-crockford>` values (at most
 /// 70 columns, no folding); legacy H1 provenance gives `X-Bolt-Version: 1`.
 pub fn format_patch_headers(p: &VerifiedProvenance) -> String {
     match p.version {
@@ -496,65 +447,65 @@ fn is_valid_git_tag_refname(tag: &str) -> bool {
     tag.split('/').all(|component| !component.starts_with('.') && !component.ends_with(".lock"))
 }
 
-/// Build a digest-bound tag name `<tag>+b3-<52-crockford>` (git-bolt 5's format,
+/// Build a digest-bound tag name `<tag>+b3-<52-crockford>` (git-bolt 6's format,
 /// binding the ID `jj-bolt id` prints) that is a valid Git tag refname. If `tag`
 /// is a SemVer version/pre-release without build metadata, the result is also
 /// valid SemVer build metadata.
-pub fn format_bound_tag(tag: &str, id: &H3Digest) -> Result<String, String> {
+pub fn format_bound_tag(tag: &str, id: &B3Digest) -> Result<String, String> {
     if !is_valid_git_tag_refname(tag) {
         return Err(format!("invalid Git tag prefix {tag:?}"));
     }
     if tag.contains('+') {
         return Err(format!("tag prefix {tag:?} already contains '+' build metadata"));
     }
-    Ok(format!("{tag}+b3-{}", id.to_crockford()))
+    Ok(format!("{tag}+b3-{}", Digest::new(*id).text()))
 }
 
 /// Format cross-boundary release provenance snippets for OCI containers, in-toto/SLSA,
 /// Cargo `[package.metadata.bolt]`, and Python `pyproject.toml` `[tool.bolt]`.
 ///
-/// `p` is the legacy H1 provenance behind the existing `blake3` keys. `commit_h3` and
-/// `tree_h3` are git-bolt 5's H3 commit ID and tree digest of the same commit, added
-/// after the existing keys as `b3:<52-crockford>`.
-pub fn format_release_meta(p: &VerifiedProvenance, commit_h3: &H3Digest, tree_h3: &H3Digest, format: &str) -> Result<String, String> {
-    if p.version != BoundaryVersion::V1 {
-        return Err("internal error: the release metadata blake3 keys carry legacy H1 digests".into());
+/// `legacy` is the V1 provenance behind the existing `blake3` keys. `current` is the V2
+/// provenance of the same commit, whose commit and tree digests are added after the
+/// existing keys as `b3:<52-crockford>`.
+pub fn format_release_meta(legacy: &VerifiedProvenance, current: &VerifiedProvenance, format: &str) -> Result<String, String> {
+    if (legacy.version, current.version) != (BoundaryVersion::V1, BoundaryVersion::V2) || legacy.commit_oid != current.commit_oid {
+        return Err("internal error: release metadata needs the V1 and the V2 provenance of one commit".into());
     }
-    let algo = p.commit_oid.format().as_str();
-    let git_oid = p.commit_oid.to_hex();
-    let c_b3 = to_hex(&p.commit_b3);
-    let t_b3 = to_hex(&p.tree_b3);
-    let c_h3 = BoundaryVersion::V2.display(commit_h3.as_bytes());
-    let t_h3 = BoundaryVersion::V2.display(tree_h3.as_bytes());
+    let algo = legacy.commit_oid.format().as_str();
+    let git_oid = legacy.commit_oid.to_hex();
+    let c_h1 = legacy.version.display(&legacy.commit_b3);
+    let t_h1 = legacy.version.display(&legacy.tree_b3);
+    let c_b31 = current.version.display(&current.commit_b3);
+    let t_b31 = current.version.display(&current.tree_b3);
 
     let oci = format!(
         "# OCI / Docker / Podman image annotations (preserved by Docker Hub, GHCR, ECR, K8s)\n\
-         --annotation dev.servil.blake3.git-commit={c_b3}\n\
-         --annotation dev.servil.blake3.git-tree={t_b3}\n\
+         --annotation dev.servil.blake3.git-commit={c_h1}\n\
+         --annotation dev.servil.blake3.git-tree={t_h1}\n\
          --annotation org.opencontainers.image.revision={git_oid}\n\
-         --annotation dev.servil.b3.git-commit={c_h3}\n\
-         --annotation dev.servil.b3.git-tree={t_h3}\n"
+         --annotation dev.servil.b3.git-commit={c_b31}\n\
+         --annotation dev.servil.b3.git-tree={t_b31}\n"
     );
     let intoto = format!(
-        "{{\n  \"digest\": {{\n    \"{algo}\": \"{git_oid}\",\n    \"blake3\": \"{c_b3}\"\n  }},\n  \"bolt_tree_blake3\": \"{t_b3}\",\n  \"bolt_commit_b3\": \"{c_h3}\",\n  \"bolt_tree_b3\": \"{t_h3}\"\n}}\n"
+        "{{\n  \"digest\": {{\n    \"{algo}\": \"{git_oid}\",\n    \"blake3\": \"{c_h1}\"\n  }},\n  \"bolt_tree_blake3\": \"{t_h1}\",\n  \"bolt_commit_b3\": \"{c_b31}\",\n  \"bolt_tree_b3\": \"{t_b31}\"\n}}\n"
     );
     let cargo = format!(
         "# Cargo.toml (preserved verbatim inside published .crate tarballs; zero Cargo warnings)\n\
          [package.metadata.bolt]\n\
-         git-commit-blake3 = \"{c_b3}\"\n\
-         git-tree-blake3 = \"{t_b3}\"\n\
+         git-commit-blake3 = \"{c_h1}\"\n\
+         git-tree-blake3 = \"{t_h1}\"\n\
          git-commit-{algo} = \"{git_oid}\"\n\
-         git-commit-b3 = \"{c_h3}\"\n\
-         git-tree-b3 = \"{t_h3}\"\n"
+         git-commit-b3 = \"{c_b31}\"\n\
+         git-tree-b3 = \"{t_b31}\"\n"
     );
     let pyproject = format!(
         "# pyproject.toml (PEP 518 reserved [tool.*] table; zero pip/uv warnings)\n\
          [tool.bolt]\n\
-         git-commit-blake3 = \"{c_b3}\"\n\
-         git-tree-blake3 = \"{t_b3}\"\n\
+         git-commit-blake3 = \"{c_h1}\"\n\
+         git-tree-blake3 = \"{t_h1}\"\n\
          git-commit-{algo} = \"{git_oid}\"\n\
-         git-commit-b3 = \"{c_h3}\"\n\
-         git-tree-b3 = \"{t_h3}\"\n"
+         git-commit-b3 = \"{c_b31}\"\n\
+         git-tree-b3 = \"{t_b31}\"\n"
     );
 
     match format {
@@ -570,6 +521,10 @@ pub fn format_release_meta(p: &VerifiedProvenance, commit_h3: &H3Digest, tree_h3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn b31(digest: &B3Digest) -> String {
+        git_bolt::base32::encode(digest, 1)
+    }
 
     fn sample_prov_in(version: BoundaryVersion) -> VerifiedProvenance {
         VerifiedProvenance {
@@ -624,10 +579,10 @@ mod tests {
     #[test]
     fn forge_comment_v2_encoding_and_mixed_versions() {
         let v2 = sample_prov_in(BoundaryVersion::V2);
-        let c = format!("b3:{}", to_crockford_32(&[0x22; 32]));
-        let t = format!("b3:{}", to_crockford_32(&[0x33; 32]));
-        let p1 = format!("b3:{}", to_crockford_32(&[0x44; 32]));
-        let p2 = format!("b3:{}", to_crockford_32(&[0x55; 32]));
+        let c = format!("b3:{}", b31(&[0x22; 32]));
+        let t = format!("b3:{}", b31(&[0x33; 32]));
+        let p1 = format!("b3:{}", b31(&[0x44; 32]));
+        let p2 = format!("b3:{}", b31(&[0x55; 32]));
         assert_eq!(format_forge_comment(&v2), format!("<!-- bolt:v2 commit={c} tree={t} parents={p1},{p2} -->"));
         let parsed = parse_forge_comment(&format_forge_comment(&v2)).unwrap();
         assert_eq!(parsed.version, BoundaryVersion::V2);
@@ -649,13 +604,20 @@ mod tests {
         let hex = "22".repeat(32);
         assert!(parse_forge_comment(&format!("<!-- bolt:v2 commit={hex} tree={t} parents=none -->")).is_err());
         assert!(parse_forge_comment(&format!("<!-- bolt:v1 commit={c} tree={hex} parents=none -->")).is_err());
-        // Strict Crockford: uppercase, a missing `b3:` prefix and non-zero trailing bits fail closed.
+        // Strict Crockford: uppercase and a missing `b3:` prefix fail closed.
         assert!(parse_forge_comment(&format!("<!-- bolt:v2 commit={} tree={t} parents=none -->", c.to_uppercase())).is_err());
         assert!(parse_forge_comment(&format!("<!-- bolt:v2 commit={} tree={t} parents=none -->", &c[3..])).is_err());
-        let mut bad_tail = c.clone();
-        bad_tail.pop();
-        bad_tail.push('1');
-        assert!(parse_forge_comment(&format!("<!-- bolt:v2 commit={bad_tail} tree={t} parents=none -->")).is_err());
+        // So do the digests of git-bolt 5, which end in 0 or g, and any other last character.
+        for tail in ["0", "g", "2", "8"] {
+            let other = format!("{}{tail}", &c[..c.len() - 1]);
+            for (commit, tree, parents) in [(&other, &t, "none"), (&c, &other, "none"), (&c, &t, other.as_str())] {
+                let comment = format!("<!-- bolt:v2 commit={commit} tree={tree} parents={parents} -->");
+                assert!(parse_forge_comment(&comment).is_err(), "{comment}");
+            }
+        }
+        let v3 = format!("b3:{}", git_bolt::base32::encode(&[0x22; 32], 0));
+        let err = parse_forge_comment(&format!("<!-- bolt:v2 commit={v3} tree={t} parents=none -->")).unwrap_err();
+        assert!(err.contains("in the format of git-bolt 5"), "{err}");
         // `bolt:v20` is not `bolt:v2`.
         assert!(parse_forge_comment(&format!("<!-- bolt:v20 commit={c} tree={t} parents=none -->")).is_err());
     }
@@ -695,7 +657,7 @@ mod tests {
     #[test]
     fn patch_headers_v2_encoding_and_mixed_forms() {
         let v2 = sample_prov_in(BoundaryVersion::V2);
-        let d = |b: u8| format!("b3:{}", to_crockford_32(&[b; 32]));
+        let d = |b: u8| format!("b3:{}", b31(&[b; 32]));
         assert_eq!(
             format_patch_headers(&v2),
             format!("X-Bolt-Version: 2\nX-Bolt-Commit: {}\nX-Bolt-Tree: {}\nX-Bolt-Parent: {}\nX-Bolt-Parent: {}\n", d(0x22), d(0x33), d(0x44), d(0x55))
@@ -714,6 +676,8 @@ mod tests {
             format!("X-Bolt-Version: 1\nX-Bolt-Version: 2\nX-Bolt-Commit: {}\nX-Bolt-Tree: {}\n\n", d(0x22), d(0x33)),
             format!("X-Bolt-Version: 3\nX-Bolt-Commit: {}\nX-Bolt-Tree: {}\n\n", d(0x22), d(0x33)),
             format!("X-Bolt-Version: 2\nX-Bolt-Commit: {}\nX-Bolt-Tree: {}\n\n", d(0x22).to_uppercase(), d(0x33)),
+            // A digest of git-bolt 5.
+            format!("X-Bolt-Version: 2\nX-Bolt-Commit: b3:{}\nX-Bolt-Tree: {}\n\n", git_bolt::base32::encode(&[0x22; 32], 0), d(0x33)),
         ] {
             assert!(parse_patch_headers(&bad).is_err(), "should reject:\n{bad}");
         }
@@ -723,20 +687,23 @@ mod tests {
     }
 
     #[test]
-    fn release_meta_refuses_h3_provenance() {
-        let id = H3Digest::from_hex(&"44".repeat(32)).unwrap();
-        assert!(format_release_meta(&sample_prov_in(BoundaryVersion::V2), &id, &id, "all").is_err());
+    fn release_meta_refuses_the_wrong_provenance() {
+        let (v1, v2) = (sample_prov(), sample_prov_in(BoundaryVersion::V2));
+        let other = VerifiedProvenance { commit_oid: GitOid::Sha1([0x12; 20]), ..v2.clone() };
+        assert!(format_release_meta(&v1, &v2, "all").is_ok());
+        for (legacy, current) in [(&v2, &v2), (&v1, &v1), (&v2, &v1), (&v1, &other)] {
+            assert!(format_release_meta(legacy, current, "all").is_err());
+        }
     }
 
     #[test]
     fn release_meta_adds_b3_keys_after_the_legacy_ones() {
         let p = sample_prov();
-        let c = H3Digest::from_hex(&"44".repeat(32)).unwrap();
-        let t = H3Digest::from_hex(&"55".repeat(32)).unwrap();
-        let (c3, t3) = (format!("b3:{}", c.to_crockford()), format!("b3:{}", t.to_crockford()));
+        let current = VerifiedProvenance { commit_b3: [0x44; 32], tree_b3: [0x55; 32], ..sample_prov_in(BoundaryVersion::V2) };
+        let (c3, t3) = (format!("b3:{}", b31(&[0x44; 32])), format!("b3:{}", b31(&[0x55; 32])));
         let (c1, t1, oid) = ("22".repeat(32), "33".repeat(32), "11".repeat(20));
         assert_eq!(
-            format_release_meta(&p, &c, &t, "oci").unwrap(),
+            format_release_meta(&p, &current, "oci").unwrap(),
             format!(
                 "# OCI / Docker / Podman image annotations (preserved by Docker Hub, GHCR, ECR, K8s)\n\
                  --annotation dev.servil.blake3.git-commit={c1}\n\
@@ -747,7 +714,7 @@ mod tests {
             )
         );
         assert_eq!(
-            format_release_meta(&p, &c, &t, "intoto").unwrap(),
+            format_release_meta(&p, &current, "intoto").unwrap(),
             format!(
                 "{{\n  \"digest\": {{\n    \"sha1\": \"{oid}\",\n    \"blake3\": \"{c1}\"\n  }},\n  \"bolt_tree_blake3\": \"{t1}\",\n  \"bolt_commit_b3\": \"{c3}\",\n  \"bolt_tree_b3\": \"{t3}\"\n}}\n"
             )
@@ -755,17 +722,18 @@ mod tests {
         let toml_tail = format!(
             "git-commit-blake3 = \"{c1}\"\ngit-tree-blake3 = \"{t1}\"\ngit-commit-sha1 = \"{oid}\"\ngit-commit-b3 = \"{c3}\"\ngit-tree-b3 = \"{t3}\"\n"
         );
-        assert!(format_release_meta(&p, &c, &t, "cargo").unwrap().ends_with(&format!("[package.metadata.bolt]\n{toml_tail}")));
-        assert!(format_release_meta(&p, &c, &t, "pyproject").unwrap().ends_with(&format!("[tool.bolt]\n{toml_tail}")));
+        assert!(format_release_meta(&p, &current, "cargo").unwrap().ends_with(&format!("[package.metadata.bolt]\n{toml_tail}")));
+        assert!(format_release_meta(&p, &current, "pyproject").unwrap().ends_with(&format!("[tool.bolt]\n{toml_tail}")));
     }
 
     #[test]
     fn bound_tag_and_release_meta_formats() {
         let p = sample_prov();
-        let id = H3Digest::from_hex(&"22".repeat(32)).unwrap();
+        let current = sample_prov_in(BoundaryVersion::V2);
+        let id = current.commit_b3;
         let tag = format_bound_tag("v1.2.3", &id).unwrap();
-        assert_eq!(tag, format!("v1.2.3+b3-{}", id.to_crockford()));
-        assert_eq!(git_bolt::hex::extract_digest_pin_from_refname(&format!("refs/tags/{tag}")).unwrap(), Some(git_bolt::hex::CommitDigestPin::H3(id)));
+        assert_eq!(tag, format!("v1.2.3+b3-{}", b31(&id)));
+        assert_eq!(Digest::in_name(&format!("refs/tags/{tag}")).unwrap(), Some(Digest::new(id)));
         assert!(format_bound_tag("v1+b3-aa", &id).is_err());
         assert!(format_bound_tag("v1.0.0+meta", &id).is_err());
         assert!(format_bound_tag("bad..name", &id).is_err());
@@ -773,19 +741,19 @@ mod tests {
         assert!(format_bound_tag("dir/.hidden", &id).is_err());
         assert!(format_bound_tag("foo.lock", &id).is_err());
         for fmt in ["all", "oci", "intoto", "cargo", "pyproject", "json"] {
-            let s = format_release_meta(&p, &id, &id, fmt).unwrap();
+            let s = format_release_meta(&p, &current, fmt).unwrap();
             assert!(s.contains(&"22".repeat(32)));
             assert!(s.contains(&"33".repeat(32)));
-            assert!(s.contains(&format!("b3:{}", id.to_crockford())));
+            assert!(s.contains(&format!("b3:{}", b31(&id))));
         }
-        assert!(format_release_meta(&p, &id, &id, "cargo").unwrap().contains("git-commit-sha1"));
+        assert!(format_release_meta(&p, &current, "cargo").unwrap().contains("git-commit-sha1"));
 
-        let mut p256 = p.clone();
-        p256.commit_oid = GitOid::Sha256([0x66; 32]);
-        let cargo256 = format_release_meta(&p256, &id, &id, "cargo").unwrap();
+        let commit_oid = GitOid::Sha256([0x66; 32]);
+        let (p256, current256) = (VerifiedProvenance { commit_oid, ..p }, VerifiedProvenance { commit_oid, ..current });
+        let cargo256 = format_release_meta(&p256, &current256, "cargo").unwrap();
         assert!(cargo256.contains("git-commit-sha256"));
         assert!(cargo256.contains(&"66".repeat(32)));
-        let intoto256 = format_release_meta(&p256, &id, &id, "intoto").unwrap();
+        let intoto256 = format_release_meta(&p256, &current256, "intoto").unwrap();
         assert!(intoto256.contains("\"sha256\": \""));
     }
 }

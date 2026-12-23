@@ -21,9 +21,10 @@ conformance vectors (`TestVectors.lean` / `tests/lean_conformance.rs`):
    `bolt:v2` comment bodies in the scanned sequence always fail closed
    (matching `tools/controls.py`), including a `bolt:v1` and a `bolt:v2`
    comment side by side.
-4. **Strict digest encodings (`isValidB3Chars_rejects_noncanonical_tail`,
-   `isValidB3Chars_rejects_hex`):** a `b3:` digest must end in `0` or `g` (zero
-   trailing bits, as in git-bolt's Crockford decoder), and a 64-hex v1 digest is
+4. **Strict digest encodings (`isValidB3Chars_rejects_other_tail`,
+   `isValidB3Chars_rejects_hex`):** a `b3:` digest must end in `1` or `h` (format
+   number 1 in the four trailing bits, as in git-bolt's `b31`), so a digest of
+   git-bolt 5, which ends in `0` or `g`, is rejected, and a 64-hex v1 digest is
    never a valid v2 digest.
 -/
 
@@ -42,7 +43,7 @@ def isValidDigest (s : String) : Bool :=
   s.toList.length == 64 && s.toList.all isLowerHexChar
 
 /-- Digest family a comment carries: `bolt:v1` (legacy H1, 64 lowercase hex) or
-    `bolt:v2` (git-bolt 5's H3, `b3:` + 52 lowercase Crockford Base32). -/
+    `bolt:v2` (git-bolt 6's `b31`, `b3:` + 52 lowercase Crockford Base32). -/
 inductive Version where
   | v1
   | v2
@@ -52,11 +53,11 @@ def crockfordAlphabet : List Char := "0123456789abcdefghjkmnpqrstvwxyz".toList
 
 def isCrockfordChar (c : Char) : Bool := crockfordAlphabet.contains c
 
-/-- `b3:` + 52 lowercase Crockford Base32 characters whose 4 trailing pad bits are
-    zero (last character `0` or `g`), matching git-bolt's `decode_crockford_32`. -/
+/-- `b3:` + 52 lowercase Crockford Base32 characters whose 4 trailing bits are the
+    format number 1 (last character `1` or `h`), matching `BoundaryVersion::parse_digest`. -/
 def isValidB3Chars : List Char → Bool
   | 'b' :: '3' :: ':' :: rest =>
-    rest.length == 52 && rest.all isCrockfordChar && (rest.getLast? == some '0' || rest.getLast? == some 'g')
+    rest.length == 52 && rest.all isCrockfordChar && (rest.getLast? == some '1' || rest.getLast? == some 'h')
   | _ => false
 
 def isValidB3 (s : String) : Bool := isValidB3Chars s.toList
@@ -504,12 +505,12 @@ theorem mergeParsedComments_rejects_conflict
       subst hp
       exact mergeParsedComments_second_conflict mid post b2 prev p2 h2 hne
 
-/-- **Canonical `b3:` Tail:** a `b3:` digest whose last character is neither `0`
-    nor `g` has non-zero trailing pad bits and is rejected. -/
-theorem isValidB3Chars_rejects_noncanonical_tail (rest : List Char)
-    (h0 : rest.getLast? ≠ some '0') (hg : rest.getLast? ≠ some 'g') :
+/-- **Tail of a `b31` Digest:** a `b3:` digest whose last character is neither `1`
+    nor `h`, such as one of git-bolt 5, is rejected. -/
+theorem isValidB3Chars_rejects_other_tail (rest : List Char)
+    (h1 : rest.getLast? ≠ some '1') (hh : rest.getLast? ≠ some 'h') :
     isValidB3Chars ('b' :: '3' :: ':' :: rest) = false := by
-  simp [isValidB3Chars, h0, hg]
+  simp [isValidB3Chars, h1, hh]
 
 /-- **Hex Is Never a `b3:` Digest:** a string of lowercase hex characters, such
     as a 64-hex v1 digest, is never a valid v2 digest (`:` is not a hex character). -/
