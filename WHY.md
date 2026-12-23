@@ -77,7 +77,7 @@ On Nadia's team, **her 30-second Monday setup saves both her bacon and her Git-u
    - The team flips `bolt.missing = error` so headerless fetches fail closed.
    - CI turns on [`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml) to enforce invisible `<!-- bolt:v2 ... -->` provenance across PRs and Squash & Merge.
    - Releases tag commits with `jj bolt tag-name v2.4.0` (`v2.4.0+b3-<52-crockford>`) and stamp containers, in-toto/SLSA attestations, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]` via `jj bolt release-meta`.
-   - And because every commit already has a Git-hash-free BLAKE3 identity from day one (except unmigrated legacy submodule gitlinks; see [`git-bolt` DESIGN.md](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md#one-sha-1-free-blake3-identity-from-day-one)), those commit IDs are already waiting.
+   - And because every commit already has a Git-hash-free BLAKE3 identity from day one (except for submodules, which are covered by their Git commit ID; see [`git-bolt` DESIGN.md](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md#submodules-are-repositories-of-their-own)), those commit IDs are already waiting.
 
 ---
 
@@ -85,10 +85,10 @@ On Nadia's team, **her 30-second Monday setup saves both her bacon and her Git-u
 
 We don't sell magic dust. Read these limits before relying on `jj-bolt`:
 
-- **Pre-1.0 experimental:** `jj-bolt` (`0.1.0`) is experimental. It uses `git-bolt` 1.x's frozen `git-bolt-blake3-v1` wire format and context strings, which are stable across `git-bolt` 1.x releases; `jj-bolt` itself has not had an independent human security audit.
-- **Default mode (`bolt.missing = ignore`)** catches tampering on any commit that retains `bolt-*` headers — and on any plain ancestor already locked beneath a carrying commit — while letting a malicious mirror strip headers from an unpinned branch tip until you enable `bolt.missing = error` or `+b3-` (or legacy `+blake3-`) ref pins.
+- **Pre-1.0 experimental:** `jj-bolt` (`0.1.0`) is experimental. It uses the frozen `b31` format of `git-bolt` 6; `jj-bolt` itself has not had an independent human security audit.
+- **Default mode (`bolt.missing = ignore`)** catches tampering on any commit that retains its `bolt-links b31` header — and on any plain ancestor already locked beneath a carrying commit — while letting a malicious mirror strip headers from an unpinned branch tip until you enable `bolt.missing = error` or `+b3-` (or legacy `+blake3-`) ref pins.
 - **Invisible forge comments (`<!-- bolt:v2 ... -->`)** survive GitHub Squash & Merge cleanly, *but* anyone with PR edit rights (or a compromised forge) can edit a PR body; treat them as cross-forge integrity glue, not an independent signature, unless paired with signed tags or external logs (see [BOUNDARIES.md](BOUNDARIES.md) for all downsides and mitigations).
 - **Signed commits (`gpgsig`)** are intentionally left untouched so existing GPG/SSH/X.509 signatures never break.
-- **Native Git object formats:** both SHA-1 (40-hex OIDs) and SHA-256 (64-hex OIDs) repositories are supported end-to-end, including clone, fetch, push, rollback, state, `fsck`, and provenance formats. SHA-256 clones use `jj git clone --object-hash sha256`; the canonical BLAKE3 IDs stay 64-hex regardless of Git's object format.
+- **Native Git object formats:** both SHA-1 (40-hex OIDs) and SHA-256 (64-hex OIDs) repositories are supported end-to-end, including clone, fetch, push, rollback, state, `fsck`, and provenance formats. SHA-256 clones use `jj git clone --object-hash sha256`; the canonical BLAKE3 IDs have the same `b3:<52-crockford>` form regardless of Git's object format.
 
 Ready to try it in 30 seconds? Head back to [README.md](README.md) or read [BOUNDARIES.md](BOUNDARIES.md) for forge, email, container, and package-manager recipes.

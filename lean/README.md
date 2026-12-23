@@ -21,9 +21,9 @@ Proved (`lake build`; standard axioms only, zero `sorry`):
 - `mergeParsedComments_rejects_conflict` — two distinct valid `bolt:v1` / `bolt:v2`
   comment bodies in the scanned sequence always fail closed (matching `tools/controls.py`),
   including a `bolt:v1` and a `bolt:v2` comment side by side.
-- `isValidB3Chars_rejects_noncanonical_tail` / `isValidB3Chars_rejects_hex` — a
-  `b3:` digest must end in `0` or `g` (zero trailing pad bits), and a 64-hex v1
-  digest is never a valid v2 digest.
+- `isValidB3Chars_rejects_other_tail` / `isValidB3Chars_rejects_hex` — a `b3:`
+  digest must end in `1` or `h` (format number 1 in the trailing bits), so one of
+  git-bolt 5 is rejected, and a 64-hex v1 digest is never a valid v2 digest.
 
 ## RFC 5322 email patch headers (`JjBolt/PatchHeaders.lean`)
 
@@ -48,10 +48,10 @@ Proved (`lake build`; standard axioms only, zero `sorry`):
 
 ## L3 Rust↔Lean differential conformance (`TestVectors.lean`)
 
-`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 47 differential
-conformance cases (25 `FORGE_CASE` vectors verified against
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 50 differential
+conformance cases (27 `FORGE_CASE` vectors verified against
 `jj_bolt::boundaries::parse_forge_comment` including ASCII vertical-tab `\x0b`
-whitespace, and 22 `PATCH_CASE` vectors verified against
+whitespace, and 23 `PATCH_CASE` vectors verified against
 `jj_bolt::boundaries::parse_patch_headers`). Linux CI regenerates
 `test-vectors.txt` and diffs it so the proved models cannot drift from Rust.
 

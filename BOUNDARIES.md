@@ -2,7 +2,7 @@
 
 `bolt-links` (written by `git-bolt` 3.x and later) and the older `bolt-tree`, `bolt-parent`, and `bolt-gitlink` commit headers protect Git objects directly across `jj-bolt` and `git-bolt`. However, commits routinely cross boundaries where raw Git commit headers are stripped or invisible: GitHub/GitLab **Squash & Merge** PRs, RFC 5322 email patches, `jj` TUIs, container registries, SBOM/SLSA attestations, and package managers.
 
-`jj-bolt` provides first-class, fail-closed commands for every one of these boundaries — each verified through `verify_commit_chain_oid` so an unverified or tampered commit is never stamped (the optional `[bolt]` `jj log` template badge in §1 is a lightweight visual cue on ref names/trailers, not a cryptographic check).
+`jj-bolt` provides first-class, fail-closed commands for every one of these boundaries — each verified through `git-bolt`'s `Verifier` so an unverified or tampered commit is never stamped (the optional `[bolt]` `jj log` template badge in §1 is a lightweight visual cue on ref names/trailers, not a cryptographic check).
 
 ---
 
@@ -24,13 +24,13 @@ This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj`
 
 ### Honest limit & `jj bolt log`
 
-`jj`'s template language (`v0.47.1`) exposes `.tags()`, `.bookmarks()`, `.remote_bookmarks()`, and `.trailers()`, **not** raw extra Git commit headers (`bolt-tree`). To inspect and cryptographically verify the invisible `bolt-tree`/`bolt-parent` headers across your graph, run:
+`jj`'s template language (`v0.47.1`) exposes `.tags()`, `.bookmarks()`, `.remote_bookmarks()`, and `.trailers()`, **not** raw extra Git commit headers (`bolt-links`). To inspect and cryptographically verify the invisible `bolt-links` headers across your graph, run:
 
 ```sh
 jj bolt log [-r <revset>]
 ```
 
-Output shows `[bolt ]` (verified carrying), `[plain]` (no headers), or `[FAIL ]` (tampered — exits non-zero) alongside each commit's `change_id`, Git OID prefix (SHA-1 or SHA-256), and verified short BLAKE3 commit ID (`b3:...`).
+Output shows `[bolt ]` (verified carrying), `[part ]` (carrying, but this shallow clone lacks the history the stamp covers), `[plain]` (no `b31` stamp of its own), `[INCOM]` (an object is missing), or `[FAIL ]` (tampered) alongside each commit's `change_id`, Git OID prefix (SHA-1 or SHA-256), and verified short BLAKE3 commit ID (`b3:...`). `[INCOM]` and `[FAIL ]` make it exit non-zero.
 
 ---
 
@@ -49,7 +49,7 @@ jj bolt forge-comment @-
 gh pr edit --body "$(gh pr view --json body --jq .body | jj bolt forge-comment @- --upsert)"
 ```
 
-The values are git-bolt 5's stamp-invariant H3 IDs (the commit value is what `jj bolt id` prints), so a comment made before `jj git push` still matches the stamped copy on the remote. The tree value is the H3 tree digest `git bolt id --tree` prints.
+The values are git-bolt 6's `b31` digests, which end in `1` or `h` (the commit value is what `jj bolt id` prints), so a comment made before `jj git push` still matches the stamped copy on the remote. The tree value is what `git bolt id --tree` prints. A `bolt:v2` value in the format of git-bolt 5, which ends in `0` or `g`, is refused.
 
 Verify the PR tip (full commit + tree + parents) or the resulting GitHub Squash & Merge commit (`--tree-only`):
 
@@ -89,7 +89,7 @@ jj bolt verify-patch-headers main < 0001-fix.patch
 jj bolt verify-patch-headers main --tree-only < 0001-fix.patch
 ```
 
-Each header line stays within 78 columns per RFC 5322 (folded headers are also accepted). The values are the same H3 IDs as in forge comments, so headers made before `jj git push` match the stamped copy. Legacy `X-Bolt-Version: 1` headers (`blake3 <64-hex>`, H1) are still accepted read-only; one message must use one digest form throughout. The parser operates on raw bytes up to the first blank header-body separator line so binary or non-UTF-8 patch bodies never break verification and body text cannot spoof `X-Bolt-*` headers.
+Each header line stays within 78 columns per RFC 5322 (folded headers are also accepted). The values are the same `b31` digests as in forge comments, so headers made before `jj git push` match the stamped copy. Legacy `X-Bolt-Version: 1` headers (`blake3 <64-hex>`, H1) are still accepted read-only; one message must use one digest form throughout. The parser operates on raw bytes up to the first blank header-body separator line so binary or non-UTF-8 patch bodies never break verification and body text cannot spoof `X-Bolt-*` headers.
 
 ---
 
@@ -97,7 +97,7 @@ Each header line stays within 78 columns per RFC 5322 (folded headers are also a
 
 ### Digest-bound release tags (`<tag>+b3-<52-crockford>`)
 
-Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `check`, and `fsck` (and on plain `git fetch` when `git-bolt` is also enabled), regardless of `bolt.missing`. The digest is the ID `jj bolt id` and `git bolt id` print, so a name made before the push also matches the pushed copy. Legacy `<tag>+blake3-<64-hex>` names are still verified:
+Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `check`, and `fsck` (and on plain `git fetch` when `git-bolt` is also enabled), regardless of `bolt.missing`. The digest is the ID `jj bolt id` and `git bolt id` print, so a name made before the push also matches the pushed copy. Names with an older digest (`+b3-` of git-bolt 5, `+blake3-<64-hex>`) are still verified. If the tag object states a digest too, in a `Bolt-Commit:` or `Bolt-Tree:` line, that one has to be right as well, and a tag with a stated digest has to keep the name in its tag object ([`git-bolt` `SPEC.md §5`](https://github.com/servil-software-factory/git-bolt/blob/main/SPEC.md#5-digests-in-names-and-tags)):
 
 ```sh
 TAG=$(jj bolt tag-name v1.0.0 main)
@@ -116,9 +116,9 @@ jj bolt release-meta main --format cargo      # Cargo.toml [package.metadata.bol
 jj bolt release-meta main --format pyproject  # pyproject.toml [tool.bolt] (PEP 518 reserved!)
 ```
 
-- **Two digest families:** every format carries git-bolt 5's H3 commit ID (what `jj bolt id` prints) and H3 tree digest (what `git bolt id --tree` prints) as `b3:<52-crockford>`, after the legacy H1 `blake3` keys: `dev.servil.b3.git-commit` / `dev.servil.b3.git-tree` annotations, `"bolt_commit_b3"` / `"bolt_tree_b3"` next to the in-toto `DigestSet`, and `git-commit-b3` / `git-tree-b3` in Cargo and Python metadata. The H3 values are the same before and after `jj git push`; the H1 commit digest covers the `bolt-links` header the push adds, so the `blake3` commit keys differ between a local commit and its pushed copy.
+- **Two digest families:** every format carries git-bolt 6's `b31` commit ID (what `jj bolt id` prints) and tree digest (what `git bolt id --tree` prints) as `b3:<52-crockford>`, after the legacy H1 `blake3` keys: `dev.servil.b3.git-commit` / `dev.servil.b3.git-tree` annotations, `"bolt_commit_b3"` / `"bolt_tree_b3"` next to the in-toto `DigestSet`, and `git-commit-b3` / `git-tree-b3` in Cargo and Python metadata. The `b31` values are the same before and after `jj git push`; the H1 commit digest covers the `bolt-links` header the push adds, so the `blake3` commit keys differ between a local commit and its pushed copy.
 - **OCI / Docker / Podman:** `dev.servil.blake3.git-commit` and `dev.servil.blake3.git-tree` annotations are preserved verbatim by Docker Hub, GHCR, ECR, `docker`, `podman`, `containerd`, and Kubernetes, and silently ignored by stock clients.
-- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys. `jj-bolt` emits the Git OID key matching the repository's object format (`sha1` or `sha256`) alongside `"blake3"`, where `"blake3"` is the canonical `git-bolt-blake3-v1` commit digest (`b3_commit`, see [`git-bolt` `SPEC.md §5`](https://github.com/servil-software-factory/git-bolt/blob/main/SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries)), not a raw file hash.
+- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys. `jj-bolt` emits the Git OID key matching the repository's object format (`sha1` or `sha256`) alongside `"blake3"`, where `"blake3"` is the legacy `git-bolt-blake3-v1` commit digest (H1), not a raw file hash.
 - **Native SHA-256 metadata:** for SHA-256 repositories, Cargo/Python metadata uses `git-commit-sha256 = "<64-hex>"` and in-toto uses `"sha256": "<64-hex>"`; SHA-1 repositories keep the original `git-commit-sha1` / `"sha1"` names for compatibility.
 - **Cargo (`[package.metadata.bolt]`):** explicitly reserved by Cargo, preserved verbatim inside published `.crate` tarballs on crates.io, zero warnings.
 - **Python (`[tool.bolt]`):** explicitly reserved by PEP 518 in `pyproject.toml`, zero `pip`/`uv` warnings.
