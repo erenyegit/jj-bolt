@@ -7,7 +7,7 @@
 
 use git_bolt::canonical::split_header_body;
 use git_bolt::chain::{ChainError, Stamp, Verified, Verifier};
-use git_bolt::digest::{Digest, Format, Scope};
+use git_bolt::digest::{Digest, Scope};
 use git_bolt::git::{GitOid, GitRepo, ObjKind, parse_tag_target};
 pub use git_bolt::refs::MissingPolicy;
 use git_bolt::tag::read_tag_object;
@@ -20,7 +20,7 @@ const MAX_TAGS: usize = 64;
 pub(crate) struct Peeled {
     pub(crate) refname: String,
     kind: ObjKind,
-    /// The commit at the end, or one made for the directory or file that is there.
+    /// The commit, directory or file at the end.
     pub(crate) oid: GitOid,
     /// Where each digest is stated, and what it is about.
     stated: Vec<(&'static str, Scope, Digest)>,
@@ -61,17 +61,14 @@ fn states_digest(raw: &[u8]) -> bool {
     read_tag_object(&[b"tag any\n\n", message].concat()).map_or(true, |tag| tag.files.is_some() || tag.commit.is_some())
 }
 
-/// Follows a ref to its end. If that is a directory or a file, returns a commit that has it: `git-bolt`
-/// hashes these only as a part of one. No ref leads to this commit, and it is the same each time.
+/// Follows a ref to its end. If that is a directory or a file, it only has to be readable: `git-bolt`
+/// hashes these only as a part of a commit, and nothing is stated about them.
 fn follow(repo: &mut GitRepo, oid: &GitOid, on_tag: impl FnMut(&[u8])) -> Result<(ObjKind, GitOid), String> {
     let (kind, oid) = follow_tags(repo, oid, on_tag)?;
-    let tree = match kind {
-        ObjKind::Blob => repo.write_object(ObjKind::Tree, &[b"100644 file\0", oid.as_bytes()].concat())?,
-        ObjKind::Tree => oid,
-        ObjKind::Commit | ObjKind::Tag => return Ok((kind, oid)),
-    };
-    let commit = format!("tree {}\nauthor jj-bolt <> 0 +0000\ncommitter jj-bolt <> 0 +0000\n\n", tree.to_hex());
-    Ok((kind, repo.write_object(ObjKind::Commit, commit.as_bytes())?))
+    if kind != ObjKind::Commit {
+        repo.read_object(&oid)?;
+    }
+    Ok((kind, oid))
 }
 
 impl Peeled {
@@ -117,11 +114,10 @@ impl Peeled {
     }
 
     /// Verifies the commit with its whole history and everything that is stated about it. `None` if
-    /// the ref leads to a directory or a file: nothing is stated about these, but they have to be such
-    /// that they can have a digest.
+    /// the ref leads to a directory or a file: nothing is stated about these.
     pub(crate) fn verify(&self, verifier: &mut Verifier<'_>) -> Result<Option<Verified>, String> {
         if self.kind != ObjKind::Commit {
-            return verifier.digest(&self.oid, Scope::Tree, Format::B31).map(|_| None).map_err(|e| blame(&self.refname, &e.message));
+            return Ok(None);
         }
         let verified = verifier.commit(&self.oid).map_err(|e| blame(&self.refname, &e.message))?;
         self.check(verifier, Scope::Commit)?;

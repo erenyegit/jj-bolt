@@ -150,10 +150,10 @@ FAULTS = [
         "                None if has_older_stamp(&raw) && false => continue,",
     ),
     (
-        "skip_directory_check",
+        "skip_reading_files_and_directories",
         "src/refs.rs",
-        "            return verifier.digest(&self.oid, Scope::Tree, Format::B31).map(|_| None)",
-        "            return Ok::<_, ChainError>(None)",
+        "    if kind != ObjKind::Commit {\n        repo.read_object",
+        "    if false {\n        repo.read_object",
     ),
     (
         "ignore_tag_objects_of_a_revision",

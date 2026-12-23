@@ -8,6 +8,7 @@ use git_bolt::digest::{Digest, Format, Scope};
 use git_bolt::git::{GitOid, GitRepo, ObjKind};
 use git_bolt::refs::{Options, verify_repository};
 use jj_bolt::boundaries::BoundaryVersion;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1474,17 +1475,8 @@ fn tag_objects_and_their_names_are_verified_on_fetch_and_push() {
     run_git(&up, &home, &["update-ref", "refs/tags/tree", &tree]);
     let pinned_tree = format!("refs/tags/tree+b3-{}", id.text());
     run_git(&up, &home, &["update-ref", &pinned_tree, &tree]);
-    // Two entries of a directory have one name. No digest is stated for it, but there cannot be one either.
     let up_repo = GitRepo::open(Some(&up)).unwrap();
-    let blob = up_repo.write_object(ObjKind::Blob, b"a\n").unwrap();
-    let entry = [&b"100644 a\0"[..], blob.as_bytes()].concat();
-    let raw = root.join("malformed-tree");
-    fs::write(&raw, entry.repeat(2)).unwrap();
-    let hashed = run_git(&up, &home, &["hash-object", "-t", "tree", "-w", "--literally", raw.to_str().unwrap()]);
-    let malformed = GitOid::from_hex(String::from_utf8_lossy(&hashed.stdout).trim(), up_repo.object_format).unwrap();
-    let outer = up_repo.write_object(ObjKind::Tree, &[&b"40000 d\0"[..], malformed.as_bytes()].concat()).unwrap();
-    run_git(&up, &home, &["update-ref", "refs/tags/malformed", &outer.to_hex()]);
-    let file = blob.to_hex();
+    let file = up_repo.write_object(ObjKind::Blob, b"a\n").unwrap().to_hex();
     run_git(&up, &home, &["update-ref", "refs/tags/file", &file]);
     // Only the last paragraph of a tag states digests, also if its name cannot be read.
     let prose =
@@ -1498,7 +1490,6 @@ fn tag_objects_and_their_names_are_verified_on_fetch_and_push() {
         ("refs/tags/tree", None),
         ("refs/tags/prose", None),
         ("refs/tags/file", None),
-        ("refs/tags/malformed", Some("duplicate tree entry \"a\"")),
         ("refs/tags/wrong", Some("its `Bolt-Commit:` line: commit ")),
         ("refs/tags/renamed", Some("tag rename mismatch: the tag object names \"good\"")),
         (&*pinned_tree, Some("it states the digest of a commit, but leads to a tree")),
@@ -1544,7 +1535,6 @@ fn tag_objects_and_their_names_are_verified_on_fetch_and_push() {
     run_git(&bob, &home, &["symbolic-ref", "-d", &format!("refs/tags/{wrong_pin}")]);
     // Without a Git repository beside it, `jj` has the tags of a remote only under `refs/jj/remote-tags/`.
     let apart = root.join("apart");
-    run_git(&up, &home, &["update-ref", "-d", "refs/tags/malformed"]);
     let clone = ["git", "clone", "--no-colocate", up.to_str().unwrap(), apart.to_str().unwrap()];
     let clone = Command::new("jj")
         .args(clone)
@@ -1576,6 +1566,62 @@ fn tag_objects_and_their_names_are_verified_on_fetch_and_push() {
         assert_eq!((push.status.success(), is_there), (why.is_none(), why.is_none()), "{name}: {said}");
         assert!(why.is_none_or(|why| said.contains("pre-push check failed") && said.contains(why)), "{name}: {said}");
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn refs_to_files_and_directories_are_read_and_nothing_is_written() {
+    let root = temp_dir("file-tags");
+    let (up, _) = create_upstream_with_carrying_commit(&root);
+    let home = root.join("bob-home");
+    setup_jj_user(&home);
+    let bob = root.join("bob");
+    run_jj(&root, &home, &["git", "clone", up.to_str().unwrap(), bob.to_str().unwrap()]);
+    let bob_git = bob.join(".git");
+    let objects = |dir: &Path| -> BTreeSet<String> {
+        let all = run_git(dir, &home, &["cat-file", "--batch-all-objects", "--batch-check"]);
+        String::from_utf8(all.stdout).unwrap().lines().map(str::to_owned).collect()
+    };
+
+    let bob_repo = GitRepo::open(Some(&bob_git)).unwrap();
+    let file = bob_repo.write_object(ObjKind::Blob, b"a file\n").unwrap().to_hex();
+    run_git(&bob, &home, &["update-ref", "refs/tags/file", &file]);
+    run_git(&bob, &home, &["update-ref", "refs/tags/tree", "refs/remotes/origin/main^{tree}"]);
+    let before = objects(&bob);
+    for command in ["fsck", "coverage"] {
+        let out = run_jj_bolt_raw(&bob, &home, &[command]);
+        assert!(out.status.success(), "{command}: {}", stderr_of(&out));
+        assert_eq!(objects(&bob), before, "{command} must not write objects");
+    }
+
+    // A fetch only adds what the remote has.
+    let up_repo = GitRepo::open(Some(&up)).unwrap();
+    let theirs = up_repo.write_object(ObjKind::Blob, b"their file\n").unwrap();
+    let their_tree = up_repo.write_object(ObjKind::Tree, &[&b"100644 theirs\0"[..], theirs.as_bytes()].concat()).unwrap();
+    for (name, oid) in [("their-file", theirs), ("their-tree", their_tree)] {
+        let name = format!("refs/tags/{name}");
+        run_git(&up, &home, &["update-ref", &name, &oid.to_hex()]);
+        let fetch = run_shim(&bob_git, &home, &["fetch", "--porcelain", "--no-tags", "origin", &format!("{name}:{name}")]);
+        assert!(fetch.status.success(), "{name}: {}", stderr_of(&fetch));
+    }
+    let allowed: BTreeSet<_> = before.union(&objects(&up)).cloned().collect();
+    assert_eq!(objects(&bob).difference(&allowed).collect::<Vec<_>>(), Vec::<&String>::new(), "a fetch must not write objects of its own");
+
+    // The second half of this file is missing on the disk.
+    let mut state = 1u32;
+    let noise = std::iter::repeat_with(|| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state.to_be_bytes()[0]
+    });
+    let damaged = bob_repo.write_object(ObjKind::Blob, &noise.take(100_000).collect::<Vec<_>>()).unwrap().to_hex();
+    run_git(&bob, &home, &["update-ref", "refs/tags/damaged", &damaged]);
+    let on_disk = bob_git.join("objects").join(&damaged[..2]).join(&damaged[2..]);
+    let half = fs::read(&on_disk).unwrap();
+    fs::rename(&on_disk, root.join("whole-object")).unwrap();
+    fs::write(&on_disk, &half[..half.len() / 2]).unwrap();
+    let fsck = run_jj_bolt_raw(&bob, &home, &["fsck"]);
+    assert!(!fsck.status.success() && stderr_of(&fsck).contains("ref refs/tags/damaged: "), "{}", stderr_of(&fsck));
 
     let _ = fs::remove_dir_all(&root);
 }
