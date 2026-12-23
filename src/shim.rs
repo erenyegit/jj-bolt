@@ -628,7 +628,7 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &Gi
 fn has_older_stamp(raw: &[u8]) -> bool {
     let header = split_header_body(raw).0;
     let has = |field: &[u8]| header.split(|&b| b == b'\n').any(|line| line.starts_with(field));
-    (has(b"bolt-links blake3-v3 ") || has(b"bolt-tree ")) && !has(b"bolt-links b31 ")
+    (has(b"bolt-links blake3-v3 ") || has(b"bolt-tree blake3 ")) && !has(b"bolt-links b31 ")
 }
 
 struct PushRefspec {

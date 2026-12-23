@@ -459,7 +459,7 @@ fn native_sha256_round_trip_push_fetch_and_cli() {
     run_jj(&bob, &home, &["bookmark", "track", "main", "--remote", "origin"]);
 
     // Push through jj-bolt-git: the remote must receive a real SHA-256 commit
-    // carrying native stamp with SHA-256 IDs (not a SHA-1 fallback).
+    // carrying a native stamp with SHA-256 IDs (not a SHA-1 fallback).
     run_jj(&bob, &home, &["new", "main", "-m", "bob sha256 commit"]);
     fs::write(bob.join("bob.txt"), "from native sha256 jj\n").unwrap();
     run_jj(&bob, &home, &["bookmark", "set", "main", "-r", "@"]);
@@ -1621,14 +1621,19 @@ fn stamps_of_git_bolt_5_are_kept_and_copied_stamps_are_replaced() {
     let fork_repo = GitRepo::open(Some(&fork)).unwrap();
     assert_eq!(fork_repo.rev_parse("refs/heads/feat^").unwrap().to_hex(), v5_c1, "a published commit must NEVER be rewritten");
 
-    // Commits of Bob: one with a stamp of git-bolt 5, which may be published somewhere, and one with a stamp for another directory.
-    let bob_repo = GitRepo::open(Some(&bob_git)).unwrap();
+    // Commits of Bob: one with a stamp of git-bolt 5, which may be published somewhere, one with a stamp for another
+    // directory, and one with a field of another program.
+    let mut bob_repo = GitRepo::open(Some(&bob_git)).unwrap();
     let c2 = bob_repo.rev_parse("refs/heads/c2").unwrap();
     let v5_c2 = write_with_v5_stamp(&bob_git, &c2);
     let c2_tree = bob_repo.rev_parse(&format!("{}^{{tree}}", c2.to_hex())).unwrap().to_hex();
     let (_, rest) = raw_c1.split_once('\n').unwrap();
     let copied = bob_repo.write_object(ObjKind::Commit, format!("tree {c2_tree}\n{rest}").as_bytes()).unwrap();
-    for (commit, name) in [(v5_c2, "v5"), (copied, "copied")] {
+    let raw_c2 = String::from_utf8(bob_repo.read_object(&c2).unwrap().1).unwrap();
+    let (header, message) = raw_c2.split_once("\n\n").unwrap();
+    let header: String = header.lines().filter(|line| !line.starts_with("bolt-links ")).map(|line| format!("{line}\n")).collect();
+    let foreign = bob_repo.write_object(ObjKind::Commit, format!("{header}bolt-tree other xyz\n\n{message}").as_bytes()).unwrap();
+    for (commit, name) in [(v5_c2, "v5"), (copied, "copied"), (foreign, "foreign")] {
         let commit = commit.to_hex();
         let id = digest_of(&bob_git, &commit, Format::B31);
         let push = run_shim(&bob_git, &home, &["push", "--porcelain", "--no-verify", "--", "origin", &format!("{commit}:refs/heads/{name}")]);

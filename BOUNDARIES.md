@@ -1,6 +1,6 @@
 # Smuggling BLAKE3 Across Tool Boundaries
 
-`bolt-links` (written by `git-bolt` 3.x and later) and the older `bolt-tree`, `bolt-parent`, and `bolt-gitlink` commit headers protect Git objects directly across `jj-bolt` and `git-bolt`. However, commits routinely cross boundaries where raw Git commit headers are stripped or invisible: GitHub/GitLab **Squash & Merge** PRs, RFC 5322 email patches, `jj` TUIs, container registries, SBOM/SLSA attestations, and package managers.
+The `bolt-links b31` commit header (written by `git-bolt` 6 and `jj-bolt`) protects Git objects directly across `jj-bolt` and `git-bolt`. However, commits routinely cross boundaries where raw Git commit headers are stripped or invisible: GitHub/GitLab **Squash & Merge** PRs, RFC 5322 email patches, `jj` TUIs, container registries, SBOM/SLSA attestations, and package managers.
 
 `jj-bolt` provides first-class, fail-closed commands for every one of these boundaries — each verified through `git-bolt`'s `Verifier` so an unverified or tampered commit is never stamped (the optional `[bolt]` `jj log` template badge in §1 is a lightweight visual cue on ref names/trailers, not a cryptographic check).
 
