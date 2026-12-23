@@ -5,7 +5,7 @@ mod require_nextest;
 
 use git_bolt::chain::{Verifier, stamp_commit};
 use git_bolt::digest::{Digest, Format, Scope};
-use git_bolt::git::{GitOid, GitRepo, ObjKind};
+use git_bolt::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind};
 use git_bolt::refs::{Options, verify_repository};
 use jj_bolt::boundaries::BoundaryVersion;
 use std::collections::BTreeSet;
@@ -1585,7 +1585,8 @@ fn refs_to_files_and_directories_are_read_and_nothing_is_written() {
     };
 
     let bob_repo = GitRepo::open(Some(&bob_git)).unwrap();
-    let file = bob_repo.write_object(ObjKind::Blob, b"a file\n").unwrap().to_hex();
+    // Larger than what `GitRepo::read_object` takes.
+    let file = bob_repo.write_object(ObjKind::Blob, &vec![0; MAX_METADATA_OBJECT_BYTES + 1]).unwrap().to_hex();
     run_git(&bob, &home, &["update-ref", "refs/tags/file", &file]);
     run_git(&bob, &home, &["update-ref", "refs/tags/tree", "refs/remotes/origin/main^{tree}"]);
     let before = objects(&bob);

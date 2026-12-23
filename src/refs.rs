@@ -12,6 +12,7 @@ use git_bolt::git::{GitOid, GitRepo, ObjKind, parse_tag_target};
 pub use git_bolt::refs::MissingPolicy;
 use git_bolt::tag::read_tag_object;
 use git_bolt::text::sanitize_for_tty;
+use std::process::Stdio;
 
 /// The longest chain of tag objects that is followed (`SPEC.md §5.3`).
 const MAX_TAGS: usize = 64;
@@ -66,7 +67,12 @@ fn states_digest(raw: &[u8]) -> bool {
 fn follow(repo: &mut GitRepo, oid: &GitOid, on_tag: impl FnMut(&[u8])) -> Result<(ObjKind, GitOid), String> {
     let (kind, oid) = follow_tags(repo, oid, on_tag)?;
     if kind != ObjKind::Commit {
-        repo.read_object(&oid)?;
+        // Not with `read_object`, which has a limit for the size.
+        let out = repo.cmd().args(["cat-file", kind.as_str(), &oid.to_hex()]).stdout(Stdio::null()).output().map_err(|e| format!("run git: {e}"))?;
+        if !out.status.success() {
+            let why = sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim());
+            return Err(format!("cannot read {} {}: {why}", kind.as_str(), oid.to_hex()));
+        }
     }
     Ok((kind, oid))
 }

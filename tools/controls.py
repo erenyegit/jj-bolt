@@ -152,8 +152,8 @@ FAULTS = [
     (
         "skip_reading_files_and_directories",
         "src/refs.rs",
-        "    if kind != ObjKind::Commit {\n        repo.read_object",
-        "    if false {\n        repo.read_object",
+        "        if !out.status.success() {",
+        "        if false && !out.status.success() {",
     ),
     (
         "ignore_tag_objects_of_a_revision",
