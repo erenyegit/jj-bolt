@@ -111,3 +111,15 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 delta = "5.0.0+b3-w3rqc9att0pg63b26qy5kg1fyhew6bwtpjs69f3qz8b54y7wt7jg -> 5.1.0+b3-axsb5fpysv9bvxnpdp6c336bgcdjeh4gxhrv2vwksy1hggnf1n0g"
 notes = "First-party Servil Software Factory release v5.1.0+b3-419p3zgycyk9zka1c2k0vrafaxp3hwsryavse6wvcs2wgnctrv40 (commit 009f5d00; 5-builder reproducible .crate SHA-256 4e4faf2a524e7c4523040e08cb2dfbac178d73e37643e97692f74e733292edcc, BLAKE3 2647e246646ebfe902d8b2c74aa64b02ccebaf92f879b4d40de1bdf38faa0077): single-file append-only Notebook write-ahead log (wal.nb, 1 fdatasync/commit), orphan .bolt.tmp.* sweep, git bolt notebook compact, global bolt.ignorePaths, #![forbid(unsafe_code)], sole runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, 278/278 nextest, 122/122 planted-fault controls, post-remediation Rule 2 review, and published Wayback-archived pre-registered 3-family security audit (audits/v5.1.0/REPORT.md, 9/9 runs, 0 Critical)."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "5.1.0+b3-axsb5fpysv9bvxnpdp6c336bgcdjeh4gxhrv2vwksy1hggnf1n0g -> 6.0.0+b3-xege340gxvc6xzem1p1bbn1j16t5yxk8gd6bq66k2vqtv7dn8axh"
+notes = "First-party Servil Software Factory release v6.0.0+b3-v212sbpc1bk2ynpdshkv96x1k830szc321a6frayr3d5rfhx7731 (commit c2c875d1; 2-builder reproducible .crate SHA-256 a1d88bc71cf88691de931e497eab53efeb844c3c6462104242e64fa5fe3e84c0, BLAKE3 918a01797780e073351dcecf91b8cafb30771245957cce7b9546addd7d47a121): frozen b31 digest format (1/h final Crockford char), simplified rewrite (~half LOC), GHSA-5567-4r4v-4c66 workflow pin-check hardening, #![forbid(unsafe_code)], sole runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, Lean 4 proofs, and published Wayback-archived pre-registered 3-family security audits (audits/v6.0.0 + audits/v6.0.0-r2)."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+delta = "6.0.0+b3-xege340gxvc6xzem1p1bbn1j16t5yxk8gd6bq66k2vqtv7dn8axh -> 6.1.0+b3-0sw1zek7hkaekwrbybmd0cvm8nggrhe80b2zr7ydnhdmsw64njbh"
+notes = "First-party Servil Software Factory release v6.1.0+b3-3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh (commit a0e48ca0; 2-builder reproducible .crate SHA-256 5d338a44b0a19d746324aaf37c5bdde98eef018ff22847b880e99b5d9c66b75e, BLAKE3 1f169b7e8d2dd907c1236d0b30e454156454727059cc200a04a076d6fe7e976e): read-only `git bolt verify checkout [<commit>]` working-tree verification against canonical b31 tree digest, #![forbid(unsafe_code)], sole runtime dep blake3-servil-core 0.20.0, 0 cargo-vet exemptions, and published Wayback-archived pre-registered 3-family security audit (audits/v6.1.0/REPORT.md, 6/6 final reports, all 10 real findings remediated before release)."
