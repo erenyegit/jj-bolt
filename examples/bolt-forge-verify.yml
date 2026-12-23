@@ -26,8 +26,7 @@ jobs:
 
       - name: Install jj + jj-bolt (pin --rev to a reviewed commit in production)
         run: |
-          # f72a899 predates bolt:v2 and only reads bolt:v1 comments: pin a revision with bolt:v2 support.
-          cargo install --locked --git https://github.com/servil-software-factory/jj-bolt --rev f72a899
+          cargo install --locked --git https://github.com/servil-software-factory/jj-bolt --rev a91f5df298951ae2e759c77525dbd024eca6a449
           curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz -o /tmp/jj.tgz
           echo "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7  /tmp/jj.tgz" | sha256sum -c -
           mkdir -p /tmp/jj-extract "$HOME/.cargo/bin"
